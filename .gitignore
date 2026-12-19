@@ -1,0 +1,10 @@
+data/cards.json
+data/history.json
+release/
+*.ipa
+*.apk
+.DS_Store
+__pycache__/
+.gradle/
+build/
+DerivedData/
