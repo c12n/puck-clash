@@ -38,10 +38,21 @@ struct LiquidGlassBar: View {
 }
 
 struct GlassSurface: ViewModifier {
+    @ViewBuilder
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             content.glassEffect(.regular, in: Capsule())
         } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    private func fallback(_ content: Content) -> some View {
+        Group {
             content
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(
