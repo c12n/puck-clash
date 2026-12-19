@@ -54,7 +54,7 @@ ACCOUNTS_LEGACY_PLAINTEXT = DATA_DIR / "accounts.json"
 ACCOUNTS_KEY_FILE = DATA_DIR / "accounts.key"
 SYNC_MINUTES = int(os.environ.get("PUCKCLASH_SYNC_MINUTES", "30"))
 PORT = int(os.environ.get("PUCKCLASH_PORT", "8920"))
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 NHL = "https://api-web.nhle.com/v1"
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl"
@@ -903,30 +903,141 @@ def _new_session(account):
     return token
 
 
-def register_account(username, password):
+PASSWORD_POLICY_TEXT = ("Password must be at least 8 characters and "
+                        "include at least 1 uppercase letter, 1 "
+                        "lowercase letter, 1 number and 1 special "
+                        "character.")
+
+
+def password_policy_error(password):
+    password = password or ""
+    if len(password) < 8:
+        return PASSWORD_POLICY_TEXT
+    if not any(c.isupper() for c in password):
+        return PASSWORD_POLICY_TEXT
+    if not any(c.islower() for c in password):
+        return PASSWORD_POLICY_TEXT
+    if not any(c.isdigit() for c in password):
+        return PASSWORD_POLICY_TEXT
+    if not any(not c.isalnum() for c in password):
+        return PASSWORD_POLICY_TEXT
+    return None
+
+
+def valid_email(email):
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",
+                             (email or "").strip()))
+
+
+def _new_recovery_code(account):
+    """One-time recovery code, shown once, stored only as a hash."""
+    raw = secrets.token_hex(6).upper()
+    code = "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+    account["recoveryCodeHash"] = hashlib.sha256(
+        code.replace("-", "").encode()).hexdigest()
+    return code
+
+
+def register_account(username, email, password, password_confirm):
     username = (username or "").strip()
+    email = (email or "").strip().lower()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username):
         return None, ("Username must be 3 to 24 characters: letters, "
                       "numbers, dots, dashes or underscores.")
-    if not password or len(password) < 8:
-        return None, "Password must be at least 8 characters."
+    if not valid_email(email):
+        return None, "Enter a valid email address."
+    error = password_policy_error(password)
+    if error:
+        return None, error
+    if password != password_confirm:
+        return None, "Passwords do not match. Re-enter your password."
     with ACCOUNTS_LOCK:
         data = _load_accounts()
         key = username.lower()
         if key in data:
             return None, "That username is taken."
+        if any(a.get("email") == email for a in data.values()):
+            return None, "That email is already used by an account."
         salt = secrets.token_hex(16)
         account = {
-            "username": username, "salt": salt,
+            "username": username, "email": email, "salt": salt,
             "passwordHash": _hash_password(password, salt),
             "createdAt": datetime.now(timezone.utc).isoformat(),
             "save": None, "saveVersion": 0, "sessions": {},
         }
+        recovery_code = _new_recovery_code(account)
         token = _new_session(account)
         data[key] = account
         _save_accounts(data)
-        return {"username": username, "token": token, "save": None,
-                "saveVersion": 0}, None
+        return {"username": username, "email": email, "token": token,
+                "save": None, "saveVersion": 0,
+                "recoveryCode": recovery_code}, None
+
+
+def recover_account(username, email, recovery_code, new_password,
+                    new_password_confirm, client_ip):
+    """Forgot-password recovery: username plus the email on the
+    account plus the one-time recovery code shown at sign-up.
+    A successful recovery sets a new password, issues a fresh
+    recovery code, and signs out every existing session."""
+    key = (username or "").strip().lower()
+    email = (email or "").strip().lower()
+    code = re.sub(r"[^A-Za-z0-9]", "", recovery_code or "").upper()
+    now = time.time()
+    attempts = [t for t in LOGIN_ATTEMPTS.get(client_ip, [])
+                if now - t < 300]
+    if len(attempts) >= 10:
+        return None, "Too many recovery attempts. Wait five minutes."
+    error = password_policy_error(new_password)
+    if error:
+        return None, error
+    if new_password != new_password_confirm:
+        return None, "Passwords do not match. Re-enter your password."
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        account = data.get(key)
+        ok = bool(account) and account.get("email") == email and \
+            bool(account.get("recoveryCodeHash")) and \
+            hmac.compare_digest(
+                account["recoveryCodeHash"],
+                hashlib.sha256(code.encode()).hexdigest())
+        if not ok:
+            attempts.append(now)
+            LOGIN_ATTEMPTS[client_ip] = attempts
+            return None, ("Recovery failed. Check your username, email "
+                          "and recovery code.")
+        salt = secrets.token_hex(16)
+        account["salt"] = salt
+        account["passwordHash"] = _hash_password(new_password, salt)
+        account["sessions"] = {}
+        new_code = _new_recovery_code(account)
+        token = _new_session(account)
+        _save_accounts(data)
+        return {"username": account["username"], "email": email,
+                "token": token, "save": account.get("save"),
+                "saveVersion": account.get("saveVersion", 0),
+                "recoveryCode": new_code}, None
+
+
+def set_account_email(token, email):
+    """Add or change the recovery email for a signed-in account
+    (accounts created before email was required). Issues a fresh
+    recovery code."""
+    email = (email or "").strip().lower()
+    if not valid_email(email):
+        return None, "Enter a valid email address."
+    with ACCOUNTS_LOCK:
+        key, account, data = account_for_token(token)
+        if account is None:
+            return None, "Sign in first."
+        if any(a.get("email") == email and k != key
+               for k, a in data.items()):
+            return None, "That email is already used by an account."
+        account["email"] = email
+        code = _new_recovery_code(account)
+        _save_accounts(data)
+        return {"username": account["username"], "email": email,
+                "recoveryCode": code}, None
 
 
 def login_account(username, password, client_ip):
@@ -948,7 +1059,8 @@ def login_account(username, password, client_ip):
             return None, "Incorrect username or password."
         token = _new_session(account)
         _save_accounts(data)
-        return {"username": account["username"], "token": token,
+        return {"username": account["username"],
+                "email": account.get("email"), "token": token,
                 "save": account.get("save"),
                 "saveVersion": account.get("saveVersion", 0)}, None
 
@@ -1124,8 +1236,25 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         body = self._json_body()
         if path == "/api/auth/register":
-            result, error = register_account(body.get("username"),
-                                             body.get("password"))
+            result, error = register_account(
+                body.get("username"), body.get("email"),
+                body.get("password"), body.get("passwordConfirm"))
+            if error:
+                return self._send(400, json.dumps({"error": error}),
+                                  "application/json")
+            return self._send(200, json.dumps(result), "application/json")
+        if path == "/api/auth/recover":
+            result, error = recover_account(
+                body.get("username"), body.get("email"),
+                body.get("recoveryCode"), body.get("password"),
+                body.get("passwordConfirm"), self.client_address[0])
+            if error:
+                return self._send(400, json.dumps({"error": error}),
+                                  "application/json")
+            return self._send(200, json.dumps(result), "application/json")
+        if path == "/api/auth/email":
+            result, error = set_account_email(
+                self.headers.get("X-Auth-Token", ""), body.get("email"))
             if error:
                 return self._send(400, json.dumps({"error": error}),
                                   "application/json")
@@ -1255,6 +1384,7 @@ class Handler(BaseHTTPRequestHandler):
                     {"error": "Sign in first."}), "application/json")
             return self._send(200, json.dumps({
                 "username": account["username"],
+                "email": account.get("email"),
                 "save": account.get("save"),
                 "saveVersion": account.get("saveVersion", 0)}),
                 "application/json")

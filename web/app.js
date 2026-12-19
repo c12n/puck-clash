@@ -77,49 +77,115 @@
       });
     } catch (e) { /* offline: the local save is kept and retried later */ }
   }
-  async function authRequest(path, username, password) {
+  const PASSWORD_POLICY = "Password must be at least 8 characters and " +
+    "include at least 1 uppercase letter, 1 lowercase letter, " +
+    "1 number and 1 special character.";
+  function passwordPolicyError(password) {
+    if (!password || password.length < 8) return PASSWORD_POLICY;
+    if (!/[A-Z]/.test(password)) return PASSWORD_POLICY;
+    if (!/[a-z]/.test(password)) return PASSWORD_POLICY;
+    if (!/[0-9]/.test(password)) return PASSWORD_POLICY;
+    if (!/[^A-Za-z0-9]/.test(password)) return PASSWORD_POLICY;
+    return null;
+  }
+  async function authRequest(path, payload) {
     const res = await fetch(apiBase + path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: username, password: password }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Account request failed.");
     return data;
   }
   function setAuth(data) {
-    auth = data ? { username: data.username, token: data.token } : null;
+    auth = data ? { username: data.username, email: data.email || null, token: data.token } : null;
     try {
       if (auth) localStorage.setItem("puckclash-auth", JSON.stringify(auth));
       else localStorage.removeItem("puckclash-auth");
     } catch (e) {}
     renderAccount();
   }
+  function showRecoveryCode(code) {
+    toast("Save your recovery code: " + code);
+    const el = $("#account");
+    if (el) {
+      el.innerHTML = '<div class="panel"><h3>Your recovery code</h3>' +
+        "<p><strong>" + esc(code) + "</strong></p>" +
+        "<p>Write this down somewhere safe. If you forget your " +
+        "password, you recover your account with your username, " +
+        "email and this code. It is shown only once.</p>" +
+        '<button class="btn small" id="auth-code-done">I saved it</button></div>';
+      $("#auth-code-done").onclick = () => renderAccount();
+    }
+  }
+  async function handleAuthData(data, created) {
+    setAuth(data);
+    if (data.save) {
+      save = data.save;
+      persist();
+      toast("Welcome back, " + data.username + ". Your saved game loaded.");
+    } else {
+      uploadSave();
+      toast(created ? "Account created. Your game now saves to your account."
+                    : "Signed in.");
+    }
+    renderAll();
+    if (data.recoveryCode) showRecoveryCode(data.recoveryCode);
+  }
   async function registerOrLogin(register) {
     const username = $("#auth-username").value.trim();
     const password = $("#auth-password").value;
     try {
-      const data = await authRequest(
-        register ? "/api/auth/register" : "/api/auth/login",
-        username, password);
-      setAuth(data);
-      if (data.save) {
-        save = data.save;
-        persist();
-        toast("Welcome back, " + data.username + ". Your saved game loaded.");
+      if (register) {
+        const email = $("#auth-email").value.trim();
+        const confirm = $("#auth-password2").value;
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+          throw new Error("Enter a valid email address.");
+        const policy = passwordPolicyError(password);
+        if (policy) throw new Error(policy);
+        if (password !== confirm)
+          throw new Error("Passwords do not match. Re-enter your password.");
+        const data = await authRequest("/api/auth/register", {
+          username: username, email: email, password: password,
+          passwordConfirm: confirm });
+        await handleAuthData(data, true);
       } else {
-        uploadSave();
-        toast("Account created. Your game now saves to your account.");
+        const data = await authRequest("/api/auth/login", {
+          username: username, password: password });
+        await handleAuthData(data, false);
       }
-      renderAll();
     } catch (err) { toast(err.message); }
   }
+  async function recoverAccount() {
+    const username = $("#auth-username").value.trim();
+    const email = $("#auth-email").value.trim();
+    const code = $("#auth-recovery-code").value.trim();
+    const password = $("#auth-password").value;
+    const confirm = $("#auth-password2").value;
+    try {
+      const policy = passwordPolicyError(password);
+      if (policy) throw new Error(policy);
+      if (password !== confirm)
+        throw new Error("Passwords do not match. Re-enter your password.");
+      const data = await authRequest("/api/auth/recover", {
+        username: username, email: email, recoveryCode: code,
+        password: password, passwordConfirm: confirm });
+      toast("Password reset. You are signed in.");
+      await handleAuthData(data, false);
+    } catch (err) { toast(err.message); }
+  }
+  let authMode = "login";
   function renderAccount() {
     const el = $("#account");
     if (!el) return;
     if (auth) {
       el.innerHTML = '<span class="badge">Signed in as ' + esc(auth.username) +
-        '</span> <button class="btn small secondary" id="auth-logout">Sign out</button>';
+        '</span> <button class="btn small secondary" id="auth-logout">Sign out</button>' +
+        (auth.email ? ""
+          : '<div><input id="auth-email" type="email" placeholder="Email for account recovery" autocomplete="email">' +
+            '<button class="btn small" id="auth-add-email">Add email</button>' +
+            '<span class="muted">Add an email so you can recover your account if you forget your password.</span></div>');
       $("#auth-logout").onclick = async () => {
         try {
           await fetch(apiBase + "/api/auth/logout", {
@@ -130,18 +196,60 @@
         setAuth(null);
         toast("Signed out. You are playing as a guest on this device.");
       };
-    } else {
-      el.innerHTML =
-        '<input id="auth-username" placeholder="Username" autocomplete="username">' +
-        '<input id="auth-password" type="password" placeholder="Password" ' +
-        'autocomplete="current-password">' +
-        '<button class="btn small" id="auth-login">Sign in</button>' +
-        '<button class="btn small secondary" id="auth-register">Create account</button>' +
-        '<span class="muted">Accounts save your collection on every device. ' +
-        "Guest play works without one.</span>";
-      $("#auth-login").onclick = () => registerOrLogin(false);
-      $("#auth-register").onclick = () => registerOrLogin(true);
+      const addEmail = $("#auth-add-email");
+      if (addEmail) addEmail.onclick = async () => {
+        try {
+          const res = await fetch(apiBase + "/api/auth/email", {
+            method: "POST",
+            headers: { "Content-Type": "application/json",
+                       "X-Auth-Token": auth.token },
+            body: JSON.stringify({ email: $("#auth-email").value.trim() }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || "Could not add email.");
+          auth.email = data.email;
+          try { localStorage.setItem("puckclash-auth", JSON.stringify(auth)); } catch (e) {}
+          toast("Email added for account recovery.");
+          if (data.recoveryCode) showRecoveryCode(data.recoveryCode);
+          else renderAccount();
+        } catch (err) { toast(err.message); }
+      };
+      return;
     }
+    const fields =
+      '<input id="auth-username" placeholder="Username" autocomplete="username">' +
+      (authMode === "login" ? ""
+        : '<input id="auth-email" type="email" placeholder="Email" autocomplete="email">') +
+      (authMode === "recover"
+        ? '<input id="auth-recovery-code" placeholder="Recovery code" autocomplete="off">'
+        : "") +
+      '<input id="auth-password" type="password" placeholder="' +
+        (authMode === "recover" ? "New password" : "Password") +
+        '" autocomplete="' + (authMode === "login" ? "current-password" : "new-password") + '">' +
+      (authMode === "login" ? ""
+        : '<input id="auth-password2" type="password" placeholder="Re-enter password" autocomplete="new-password">' +
+          '<span class="muted">' + PASSWORD_POLICY + "</span>");
+    const actions =
+      authMode === "login"
+        ? '<button class="btn small" id="auth-login">Sign in</button>' +
+          '<button class="btn small secondary" id="auth-show-register">Create account</button>' +
+          '<button class="btn small secondary" id="auth-show-recover">Forgot password</button>'
+        : authMode === "register"
+          ? '<button class="btn small" id="auth-register">Create account</button>' +
+            '<button class="btn small secondary" id="auth-show-login">Sign in</button>'
+          : '<button class="btn small" id="auth-recover">Reset password</button>' +
+            '<button class="btn small secondary" id="auth-show-login">Sign in</button>' +
+            '<span class="muted">Enter your username, email and the recovery code you saved at sign-up.</span>';
+    el.innerHTML = fields + actions +
+      '<span class="muted">Accounts save your collection on every device. ' +
+      "Guest play works without one.</span>";
+    const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
+    on("#auth-login", () => registerOrLogin(false));
+    on("#auth-register", () => registerOrLogin(true));
+    on("#auth-recover", () => recoverAccount());
+    on("#auth-show-register", () => { authMode = "register"; renderAccount(); });
+    on("#auth-show-recover", () => { authMode = "recover"; renderAccount(); });
+    on("#auth-show-login", () => { authMode = "login"; renderAccount(); });
   }
   function newSave() {
     const rng = G.makeRng();
@@ -1455,7 +1563,9 @@
       "username and password and your Pucks, collection, deck and fantasy " +
       "league save to the server, ready on every device where you sign " +
       "in. Accounts are stored encrypted on the server, never as " +
-      "plaintext. There is no password recovery, so keep your password safe.</p>" +
+      "plaintext. If you forget your password, recover your account " +
+      "with your username, email and the recovery code shown when " +
+      "you created the account. Keep that code safe.</p>" +
       "</div>";
   }
 
