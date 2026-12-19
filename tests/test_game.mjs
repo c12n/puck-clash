@@ -168,5 +168,31 @@ function simMatch(rng, salaryA, salaryB, tierA, tierB) {
   check("budget fantasy roster validates", v.ok, v.errors.join("; "));
 }
 
+// --- v1.1.0: form RNG and best-move hints ---
+{
+  const hot = { ...cards.find(c => c.position !== "G" && c.stats.shots > 50),
+    form: { label: "Hot", games: 5, modifier: 0.08, summary: "10 pts in last 5 games" } };
+  const cold = { ...hot, form: { label: "Cold", games: 5, modifier: -0.04,
+    summary: "0 pts in last 5 games" } };
+  check("hot form crits more often than cold form",
+    G.critChance(hot) > G.critChance(cold));
+  const hotGoalie = { ...cards.find(c => c.position === "G"),
+    form: { label: "Hot", games: 5, modifier: 0.08, summary: "5W in last 5" } };
+  const coldGoalie = { ...hotGoalie,
+    form: { label: "Cold", games: 5, modifier: -0.05, summary: "0W in last 5" } };
+  check("hot goalie form saves more often than cold form",
+    G.saveChance(hotGoalie) > G.saveChance(coldGoalie));
+  check("real NHL games in snapshot", snap.games && snap.games.length > 0);
+  check("player form from real games in snapshot",
+    cards.some(c => c.form && c.form.games > 0));
+  const rng = G.makeRng(new G.SeededRNG(42));
+  const deckA = G.buildAutoDeck(cards, rng, 2050);
+  const deckB = G.buildAutoDeck(cards, rng, 2050);
+  const state = G.newBattle(deckA, deckB, byId, rng);
+  const hint = G.bestMove(state, 0);
+  check("best move hint explains itself",
+    hint && typeof hint.text === "string" && hint.text.length > 10);
+}
+
 console.log(failures ? "\n" + failures + " FAILURES" : "\nALL TESTS PASSED");
 process.exit(failures ? 1 : 0);

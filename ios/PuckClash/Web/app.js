@@ -17,6 +17,10 @@
     "", // same origin, when self-hosted
     "https://puckclash.07051969.xyz",
   ];
+  let apiBase = "https://puckclash.07051969.xyz";
+  let auth = null;
+  try { auth = JSON.parse(localStorage.getItem("puckclash-auth") || "null"); }
+  catch (e) { auth = null; }
 
   /* ---------- saved state ---------- */
   const SAVE_KEY = "puckclash-save-v1";
@@ -28,9 +32,91 @@
     } catch (e) { /* fresh save below */ }
     return null;
   }
+  let saveUploadTimer = null;
   function persist() {
     try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {}
     $("#pucks").textContent = save ? save.pucks : 0;
+    if (auth && save) {
+      clearTimeout(saveUploadTimer);
+      saveUploadTimer = setTimeout(uploadSave, 1200);
+    }
+  }
+  async function uploadSave() {
+    if (!auth || !save) return;
+    try {
+      await fetch(apiBase + "/api/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json",
+                   "X-Auth-Token": auth.token },
+        body: JSON.stringify({ save: save }),
+      });
+    } catch (e) { /* offline: the local save is kept and retried later */ }
+  }
+  async function authRequest(path, username, password) {
+    const res = await fetch(apiBase + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: username, password: password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Account request failed.");
+    return data;
+  }
+  function setAuth(data) {
+    auth = data ? { username: data.username, token: data.token } : null;
+    try {
+      if (auth) localStorage.setItem("puckclash-auth", JSON.stringify(auth));
+      else localStorage.removeItem("puckclash-auth");
+    } catch (e) {}
+    renderAccount();
+  }
+  async function registerOrLogin(register) {
+    const username = $("#auth-username").value.trim();
+    const password = $("#auth-password").value;
+    try {
+      const data = await authRequest(
+        register ? "/api/auth/register" : "/api/auth/login",
+        username, password);
+      setAuth(data);
+      if (data.save) {
+        save = data.save;
+        persist();
+        toast("Welcome back, " + data.username + ". Your saved game loaded.");
+      } else {
+        uploadSave();
+        toast("Account created. Your game now saves to your account.");
+      }
+      renderAll();
+    } catch (err) { toast(err.message); }
+  }
+  function renderAccount() {
+    const el = $("#account");
+    if (!el) return;
+    if (auth) {
+      el.innerHTML = '<span class="badge">Signed in as ' + esc(auth.username) +
+        '</span> <button class="btn small secondary" id="auth-logout">Sign out</button>';
+      $("#auth-logout").onclick = async () => {
+        try {
+          await fetch(apiBase + "/api/auth/logout", {
+            method: "POST",
+            headers: { "X-Auth-Token": auth.token },
+          });
+        } catch (e) {}
+        setAuth(null);
+        toast("Signed out. You are playing as a guest on this device.");
+      };
+    } else {
+      el.innerHTML =
+        '<input id="auth-username" placeholder="Username" autocomplete="username">' +
+        '<input id="auth-password" type="password" placeholder="Password" ' +
+        'autocomplete="current-password">' +
+        '<button class="btn small" id="auth-login">Sign in</button>' +
+        '<button class="btn small secondary" id="auth-register">Create account</button>' +
+        '<span class="muted">Accounts save your collection on every device. ' +
+        "Guest play works without one.</span>";
+      $("#auth-login").onclick = () => registerOrLogin(false);
+      $("#auth-register").onclick = () => registerOrLogin(true);
+    }
   }
   function newSave() {
     const rng = G.makeRng();
@@ -58,7 +144,7 @@
     for (const base of API_BASES) {
       try {
         const res = await fetch(base + "/api/cards", { cache: "no-store" });
-        if (res.ok) { snap = await res.json(); snap.source = base || "self-hosted server"; break; }
+        if (res.ok) { snap = await res.json(); apiBase = base; snap.source = base || "self-hosted server"; break; }
       } catch (e) { /* try next */ }
     }
     if (!snap) {
@@ -69,6 +155,7 @@
     cardById = {};
     for (const c of snap.cards) cardById[c.id] = c;
     if (!save) { save = newSave(); }
+    renderAccount();
     persist();
     renderSyncLine();
     renderAll();
@@ -87,6 +174,12 @@
     if (st.state === "healthy") return "";
     const detail = st.detail ? " | " + esc(st.detail) : "";
     return '<span class="badge ' + esc(st.state) + '">' + esc(st.label) + detail + "</span>";
+  }
+  function formBadge(card) {
+    const form = card.form;
+    if (!form || !form.games) return "";
+    return '<span class="badge form-' + esc(form.label.toLowerCase()) + '">' +
+      esc(form.label) + " form | " + esc(form.summary) + "</span>";
   }
   function statsLine(card) {
     const s = card.stats;
@@ -116,7 +209,7 @@
       '<div class="name">' + esc(card.name) + "</div>" +
       '<div class="meta">' + esc(card.team) + " | " + esc(card.position) +
       (card.number != null ? " | #" + esc(card.number) : "") + " | " + esc(card.rarity) + "</div>" +
-      statusBadge(card) +
+      statusBadge(card) + formBadge(card) +
       (owned ? '<span class="badge">Owned x' + owned + "</span>" : "") +
       '<div class="meta">HP ' + card.hp + " | " + esc(card.style) +
       " | Weak " + esc(card.weakness) + " | Resist " + esc(card.resistance) +
@@ -176,36 +269,84 @@
     persist();
   }
 
-  /* ---------- Play / battle ---------- */
+  /* ---------- Play / battle ----------
+     Modes: cpu (against a CPU player), practice (training with hints),
+     pass (two people on one device), online (two people, room code). */
+  let battleMode = "cpu";
+  let mySide = 0;           // online: which side is this player
+  let autoPlay = false;
+  let room = null;          // {code, token, side, version, pollTimer}
+  let playerNames = ["You", "CPU"];
+
+  function viewSide() {
+    if (battleMode === "online") return mySide;
+    if (battleMode === "pass") return battle.current;
+    return 0;
+  }
+  function canAct() {
+    if (!battle || battle.winner !== null) return false;
+    if (battleMode === "online") return battle.current === mySide;
+    return true; // cpu, practice and pass-and-play act for the current side
+  }
+  function actingSide() {
+    return battleMode === "online" ? mySide : battle.current;
+  }
+
   function renderPlay() {
     const el = $("#tab-play");
+    if (room && !battle) { renderRoomLobby(); return; }
     if (!battle) {
       const today = new Date().toISOString().slice(0, 10);
       const dailyReady = save.lastDaily !== today;
       el.innerHTML =
         '<div class="panel"><h2>Play a match</h2>' +
-        "<p>First to score <strong>4 Goals</strong> by Knocking Out opposing players wins. " +
+        "<p>Score <strong>4 Goals</strong> by Knocking Out opposing players to win. " +
         "Legendary stars are worth 2 Goals. Win Pucks, then spend them on card packs.</p>" +
-        "<p class=\"muted\">Record: " + save.wins + "W - " + save.losses + "L | " +
-        "Deck Cap Hit " + deckSalary() + " of " + G.BALANCE.deckSalaryCap + " Pucks</p>" +
+        '<p class="muted">Record: ' + save.wins + " wins, " + save.losses +
+        " losses | Deck Cap Hit " + deckSalary() + " of " +
+        G.BALANCE.deckSalaryCap + " Pucks</p>" +
+        "<h3>Play against the CPU</h3>" +
         Object.keys(G.AI_TIERS).map(tier =>
           '<button class="btn" data-start="' + tier + '">Play ' + G.AI_TIERS[tier].label +
-          " | win " + G.BALANCE.rewards[tier] + " Pucks</button>").join("") +
+          " CPU | win " + G.BALANCE.rewards[tier] + " Pucks</button>").join("") +
+        "<h3>Practice and training</h3>" +
+        "<p>Learn the game against a gentle CPU player, with a hint on every turn " +
+        "and a button that plays the best move for you. No Pucks are won or lost.</p>" +
+        '<button class="btn secondary" id="start-practice">Start practice match</button>' +
+        "<h3>Play against a person</h3>" +
+        "<p>Pass and play: two people take turns on this device. " +
+        "Online: create a room, share the code, and play from two devices.</p>" +
+        '<button class="btn secondary" id="start-pass">Pass and play (2 players)</button>' +
+        '<button class="btn secondary" id="room-create">Create online room</button>' +
+        '<div><input id="room-code" placeholder="Room code" maxlength="6" ' +
+        'style="text-transform:uppercase">' +
+        '<button class="btn secondary" id="room-join">Join online room</button></div>' +
+        "<h3>Auto play</h3>" +
+        '<label><input type="checkbox" id="auto-play-toggle" ' +
+        (autoPlay ? "checked" : "") +
+        "> Auto play: the AI picks the best card and plays my turns for me</label>" +
         (dailyReady
-          ? '<button class="btn secondary" id="daily">Claim daily ' + G.BALANCE.rewards.daily + " Pucks</button>"
-          : '<span class="badge">Daily Pucks claimed</span>') +
+          ? '<div><button class="btn secondary" id="daily">Claim daily ' +
+            G.BALANCE.rewards.daily + " Pucks</button></div>"
+          : '<div><span class="badge">Daily Pucks claimed</span></div>') +
         (save.collection["mult-puck"]
           ? '<label style="display:block;margin-top:10px"><input type="checkbox" id="arm-puck-mult" ' +
             (save.puckMultiplierArmed ? "checked" : "") +
             "> Attach Puck Multiplier (owned x" + save.collection["mult-puck"] +
-            "): win pays 1.5x Pucks</label>"
+            "): a win pays 1.5x Pucks</label>"
           : "") +
         "</div>" +
-        '<div class="panel"><h2>Your Active lineup preview</h2><div class="grid">' +
+        '<div class="panel"><h2>Your starting lineup</h2><div class="grid">' +
         save.deck.playerIds.slice(0, 6).map(id => cardHtml(cardById[id])).join("") +
         "</div></div>";
       el.querySelectorAll("[data-start]").forEach(b =>
-        b.onclick = () => startBattle(b.dataset.start));
+        b.onclick = () => startBattle(b.dataset.start, "cpu"));
+      $("#start-practice").onclick = () => startBattle("rookie", "practice");
+      $("#start-pass").onclick = () => startBattle("pro", "pass");
+      $("#room-create").onclick = () => createRoom();
+      $("#room-join").onclick = () =>
+        joinRoom($("#room-code").value.trim().toUpperCase());
+      $("#auto-play-toggle").onchange = e => { autoPlay = e.target.checked; };
       const daily = $("#daily");
       if (daily) daily.onclick = () => {
         save.lastDaily = today;
@@ -222,39 +363,163 @@
   function deckSalary() {
     return G.deckSalary(save.deck.playerIds.map(id => cardById[id]).filter(Boolean));
   }
-  function startBattle(tier) {
+  function deckIsLegal() {
     const check = G.validateDeck(save.deck.playerIds, save.deck.specialIds, cardById);
     if (!check.ok) {
       toast("Fix your deck first: " + check.errors[0]);
       goTab("deck");
-      return;
+      return false;
     }
+    return true;
+  }
+  function startBattle(tier, mode) {
+    if (!deckIsLegal()) return;
+    battleMode = mode;
     battleTier = tier;
     battleRewardPaid = false;
+    mySide = 0;
     const rng = G.makeRng();
-    const aiDeck = G.buildAutoDeck(snap.cards, rng, G.AI_TIERS[tier].salary);
-    battle = G.newBattle(save.deck, aiDeck, cardById, rng);
+    let opponentDeck;
+    if (mode === "pass") {
+      opponentDeck = G.buildAutoDeck(snap.cards, rng, 2050);
+      playerNames = ["Player 1", "Player 2"];
+    } else {
+      opponentDeck = G.buildAutoDeck(snap.cards, rng, G.AI_TIERS[tier].salary);
+      playerNames = ["You", G.AI_TIERS[tier].label + " CPU"];
+    }
+    battle = G.newBattle(save.deck, opponentDeck, cardById, rng);
     battle.rng = rng;
-    battle.log.push({ text: "Match start vs " + G.AI_TIERS[tier].label +
-      " AI. Opening round: no attacking, set your lines." });
+    battle.log.push({ text: mode === "practice"
+      ? "Practice match. Follow the hints, or tap Play Best Move. No Pucks at stake."
+      : "Match started. Opening round: no attacking, set your lines first." });
     renderPlay();
+    maybeAutoPlay();
   }
+
+  /* ---------- Online rooms ---------- */
+  async function roomApi(path, body, token) {
+    const res = await fetch(apiBase + path, {
+      method: body ? "POST" : "GET",
+      headers: Object.assign({ "Content-Type": "application/json" },
+        token ? { "X-Room-Token": token } : {}),
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Room request failed.");
+    return data;
+  }
+  function displayName() {
+    return auth ? auth.username : "Guest";
+  }
+  async function createRoom() {
+    if (!deckIsLegal()) return;
+    try {
+      const created = await roomApi("/api/rooms", { name: displayName() });
+      room = { code: created.code, token: created.token, side: 0, version: 0 };
+      mySide = 0;
+      battleMode = "online";
+      await roomApi("/api/rooms/" + room.code + "/deck",
+        { deck: save.deck }, room.token);
+      startRoomPolling();
+      renderPlay();
+    } catch (err) { toast(err.message); }
+  }
+  async function joinRoom(code) {
+    if (!code) { toast("Enter the room code first."); return; }
+    if (!deckIsLegal()) return;
+    try {
+      const joined = await roomApi("/api/rooms/" + code + "/join",
+        { name: displayName() });
+      room = { code: code, token: joined.token, side: 1, version: 0 };
+      mySide = 1;
+      battleMode = "online";
+      await roomApi("/api/rooms/" + code + "/deck",
+        { deck: save.deck }, room.token);
+      startRoomPolling();
+      renderPlay();
+    } catch (err) { toast(err.message); }
+  }
+  function renderRoomLobby() {
+    $("#tab-play").innerHTML =
+      '<div class="panel"><h2>Online room ' + esc(room.code) + "</h2>" +
+      "<p>Share this code with the other player: <strong>" + esc(room.code) +
+      "</strong></p><p class=\"muted\">Waiting for the second player to join " +
+      "and lock in a deck. The match starts automatically.</p>" +
+      '<button class="btn secondary" id="room-leave">Leave room</button></div>';
+    $("#room-leave").onclick = leaveRoom;
+  }
+  function leaveRoom() {
+    if (room && room.pollTimer) clearInterval(room.pollTimer);
+    room = null;
+    battle = null;
+    renderAll();
+  }
+  function startRoomPolling() {
+    if (room.pollTimer) clearInterval(room.pollTimer);
+    room.pollTimer = setInterval(pollRoom, 2000);
+    pollRoom();
+  }
+  async function pollRoom() {
+    if (!room) return;
+    try {
+      const view = await roomApi("/api/rooms/" + room.code, null, room.token);
+      playerNames = view.players.map(p => p.name);
+      if (view.version === room.version && battle) return;
+      room.version = view.version;
+      if (!view.started) {
+        // Host creates the battle once both decks are in.
+        if (room.side === 0 && view.decks && view.decks[0] && view.decks[1]) {
+          const rng = G.makeRng();
+          battle = G.newBattle(view.decks[0], view.decks[1], cardById, rng);
+          battle.rng = rng;
+          battleRewardPaid = false;
+          battle.log.push({ text: "Online match started. Good luck, " +
+            playerNames[0] + " and " + playerNames[1] + "." });
+          await uploadRoomState();
+        }
+        renderPlay();
+        return;
+      }
+      // Adopt the shared state when it is the other player's move.
+      if (!battle || battle.current !== mySide || battle.winner !== null) {
+        const rng = battle ? battle.rng : G.makeRng();
+        battle = view.state;
+        battle.rng = rng;
+        renderBattle();
+      }
+    } catch (err) { /* keep polling; transient network errors are normal */ }
+  }
+  async function uploadRoomState() {
+    if (!room || !battle) return;
+    const state = JSON.parse(JSON.stringify(battle, (k, v) =>
+      k === "rng" ? undefined : v));
+    try {
+      const view = await roomApi("/api/rooms/" + room.code + "/state",
+        { state: state, baseVersion: room.version }, room.token);
+      room.version = view.version;
+    } catch (err) {
+      toast("Online sync: " + err.message);
+      pollRoom();
+    }
+  }
+
   function inPlayHtml(p, sideIdx, idx, isActive) {
     if (!p) return '<div class="card"><div class="name">No Active player</div></div>';
     const pct = Math.max(0, Math.round(100 * p.hp / p.maxHp));
+    const mine = sideIdx === viewSide() && canAct();
     return '<div class="card rarity-' + esc(p.card.rarity) + '">' +
       '<span class="rating">' + p.card.rating + "</span>" +
       (p.card.headshot ? '<img class="headshot" alt="" src="' + esc(p.card.headshot) + '">' : "") +
       '<div class="name">' + esc(p.card.name) + "</div>" +
       '<div class="meta">' + esc(p.card.team) + " | " + esc(p.card.position) +
-      " | " + esc(p.card.style) + "</div>" + statusBadge(p.card) +
+      " | " + esc(p.card.style) + "</div>" + statusBadge(p.card) + formBadge(p.card) +
       (p.shaken ? '<span class="badge sick">Shaken</span>' : "") +
       (p.multiplier ? '<span class="badge">' + esc(p.multiplier.name) + " attached</span>" : "") +
       '<div>HP <strong>' + Math.max(0, p.hp) + " / " + p.maxHp + "</strong></div>" +
       '<div class="hpbar' + (pct <= 35 ? " low" : "") + '"><div style="width:' + pct + '%"></div></div>' +
       '<div class="energy-pips" aria-label="Shift Energy">' +
       "●".repeat(p.energy) + '<span class="muted">' + (p.energy ? "" : "no Energy") + "</span></div>" +
-      (sideIdx === 0 && battle.current === 0 && battle.winner === null
+      (mine
         ? '<button class="btn small secondary" data-attach="' + idx + '">Attach Energy</button>' +
           (!isActive ? '<button class="btn small secondary" data-retreat="' + (idx - 1) + '">Retreat to here</button>' : "")
         : "") +
@@ -262,64 +527,93 @@
   }
   function renderBattle() {
     const el = $("#tab-play");
-    const me = battle.sides[0], foe = battle.sides[1];
-    const myTurn = battle.current === 0 && battle.winner === null;
+    const vs = viewSide();
+    const me = battle.sides[vs], foe = battle.sides[1 - vs];
+    const myTurn = canAct();
     let html = '<div class="panel">';
-    html += '<div class="score-line"><span>You ' + me.goals + " Goals</span>" +
-      "<span>Round " + (battle.turn + 1) + "</span>" +
-      "<span>" + foe.goals + " Goals " + G.AI_TIERS[battleTier].label + " AI</span></div>";
+    html += '<div class="score-line"><span>' + esc(playerNames[vs]) + " " +
+      me.goals + " Goals</span><span>Round " + (battle.turn + 1) + "</span>" +
+      "<span>" + foe.goals + " Goals " + esc(playerNames[1 - vs]) + "</span></div>";
     if (battle.winner !== null) {
-      const won = battle.winner === 0;
-      html += "<h2>" + (won ? "You win" : "You lose") + "</h2>";
+      const won = battle.winner === vs;
+      html += "<h2>" + (battleMode === "pass"
+        ? esc(playerNames[battle.winner]) + " wins"
+        : won ? "You win" : "You lose") + "</h2>";
       if (!battleRewardPaid) {
         battleRewardPaid = true;
-        let reward = won ? G.BALANCE.rewards[battleTier] : G.BALANCE.rewards.loss;
-        let note = "";
-        if (won && save.puckMultiplierArmed && save.collection["mult-puck"] > 0) {
-          save.collection["mult-puck"]--;
-          save.puckMultiplierArmed = false;
-          reward = Math.round(reward * 1.5);
-          note = " Puck Multiplier applied: 1.5x.";
+        if (battleMode === "practice") {
+          html += "<p>Practice complete. Play a CPU match to win Pucks, " +
+            "or run practice again.</p>";
+        } else if (battleMode === "pass") {
+          html += "<p>Good game. No Pucks change hands in pass and play.</p>";
+        } else {
+          let reward = won
+            ? (battleMode === "online" ? 120 : G.BALANCE.rewards[battleTier])
+            : G.BALANCE.rewards.loss;
+          let note = "";
+          if (won && save.puckMultiplierArmed && save.collection["mult-puck"] > 0) {
+            save.collection["mult-puck"]--;
+            save.puckMultiplierArmed = false;
+            reward = Math.round(reward * 1.5);
+            note = " Puck Multiplier applied: 1.5x.";
+          }
+          save.pucks += reward;
+          if (won) save.wins++; else save.losses++;
+          persist();
+          html += "<p>+" + reward + " Pucks." + note + " Spend them on packs.</p>";
         }
-        save.pucks += reward;
-        if (won) save.wins++; else save.losses++;
-        persist();
-        html += "<p>+" + reward + " Pucks." + note + " Spend them on packs.</p>";
       }
       html += '<button class="btn" id="battle-done">Back</button>' +
         '<button class="btn secondary" id="battle-packs">Open packs</button>';
     } else {
       html += '<p class="muted">' + (myTurn
-        ? "Your turn. Bench players, attach 1 Energy, play a card, then attack or end turn."
-        : "Opponent is playing...") + "</p>";
+        ? (battleMode === "pass"
+            ? esc(playerNames[battle.current]) + ", it is your turn. "
+            : "Your turn. ") +
+          "Bench players, attach 1 Energy, play 1 Play card, then attack or end your turn."
+        : "Waiting for " + esc(playerNames[battle.current]) + "...") + "</p>";
+      html += '<label><input type="checkbox" id="auto-play-battle" ' +
+        (autoPlay ? "checked" : "") +
+        "> Auto play: the AI picks the best card for me</label>";
     }
-    html += '<h3>Opponent Active</h3><div class="active-card">' +
-      inPlayHtml(foe.active, 1, 0, true) + "</div>";
-    html += '<h3>Opponent Bench</h3><div class="bench-row">' +
-      foe.bench.map((p, i) => inPlayHtml(p, 1, i + 1, false)).join("") + "</div>";
-    html += '<h3>Your Bench</h3><div class="bench-row">' +
-      me.bench.map((p, i) => inPlayHtml(p, 0, i + 1, false)).join("") + "</div>";
-    html += '<h3>Your Active</h3><div class="active-card">' +
-      inPlayHtml(me.active, 0, 0, true) + "</div>";
+    if (battleMode === "practice" && battle.winner === null && myTurn) {
+      const hint = G.bestMove(battle, 0);
+      if (hint) {
+        html += '<div class="panel hint"><h3>Training hint</h3><p>' +
+          esc(hint.text) + '</p><button class="btn" id="practice-best">' +
+          "Play best move</button></div>";
+      }
+    }
+    html += "<h3>" + esc(playerNames[1 - vs]) + " Active</h3>" +
+      '<div class="active-card">' + inPlayHtml(foe.active, 1 - vs, 0, true) + "</div>";
+    html += "<h3>" + esc(playerNames[1 - vs]) + " Bench</h3>" +
+      '<div class="bench-row">' +
+      foe.bench.map((p, i) => inPlayHtml(p, 1 - vs, i + 1, false)).join("") + "</div>";
+    html += "<h3>" + esc(playerNames[vs]) + " Bench</h3>" +
+      '<div class="bench-row">' +
+      me.bench.map((p, i) => inPlayHtml(p, vs, i + 1, false)).join("") + "</div>";
+    html += "<h3>" + esc(playerNames[vs]) + " Active</h3>" +
+      '<div class="active-card">' + inPlayHtml(me.active, vs, 0, true) + "</div>";
 
     if (myTurn && me.active) {
       html += "<h3>Attacks</h3>" + me.active.card.attacks.map((a, i) =>
         '<button class="btn" data-attack="' + i + '"' +
         (me.active.energy < a.cost ? " disabled" : "") + ">" +
-        esc(a.name) + " | " + a.cost + " Energy | " + a.damage + " dmg</button>").join("");
+        esc(a.name) + " | " + a.cost + " Energy | " + a.damage + " damage</button>").join("");
       html += '<button class="btn secondary" id="end-turn">End turn</button>';
     }
     if (battle.winner === null) {
-      html += "<h3>Your hand (" + me.hand.length + ") | Deck " + me.deck.length + "</h3>";
+      html += "<h3>" + esc(playerNames[vs]) + " hand (" + me.hand.length +
+        ") | Deck " + me.deck.length + "</h3>";
       html += '<div class="hand-row">' + me.hand.map((c, i) => {
         if (c.kind === "energy")
           return '<div class="hand-card"><strong>Shift Energy</strong><br>' +
-            '<span class="muted">Attach 1 per turn using Attach Energy on a player.</span></div>';
+            '<span class="muted">Attach 1 per turn with the Attach Energy button on a player.</span></div>';
         if (c.kind === "player") {
           const card = cardById[c.id];
           return '<div class="hand-card"><strong>' + esc(card.name) + "</strong><br>" +
             esc(card.team) + " | " + esc(card.position) + " | " + card.rating + " OVR<br>" +
-            (myTurn ? '<button class="btn small" data-bench="' + i + '">To Bench</button>' : "") + "</div>";
+            (myTurn ? '<button class="btn small" data-bench="' + i + '">Move to Bench</button>' : "") + "</div>";
         }
         const card = G.SPECIAL_BY_ID[c.id];
         return '<div class="hand-card"><strong>' + esc(card.name) + "</strong><br>" +
@@ -334,47 +628,100 @@
     const log = $("#battle-log");
     if (log) log.scrollTop = log.scrollHeight;
 
+    const side = actingSide();
     el.querySelectorAll("[data-attack]").forEach(b => b.onclick = () => {
-      G.attack(battle, 0, Number(b.dataset.attack), battle.rng);
+      G.attack(battle, side, Number(b.dataset.attack), battle.rng);
       afterPlayerAction();
     });
     el.querySelectorAll("[data-attach]").forEach(b => b.onclick = () => {
-      if (!G.attachEnergy(battle, 0, Number(b.dataset.attach)))
-        toast("No Energy in hand, or already attached this turn.");
-      renderBattle();
+      if (!G.attachEnergy(battle, side, Number(b.dataset.attach)))
+        toast("No Energy in hand, or you have already attached Energy this turn.");
+      afterMinorAction();
     });
     el.querySelectorAll("[data-bench]").forEach(b => b.onclick = () => {
-      if (!G.benchFromHand(battle, 0, Number(b.dataset.bench), cardById))
-        toast("Bench is full (5).");
-      renderBattle();
+      if (!G.benchFromHand(battle, side, Number(b.dataset.bench), cardById))
+        toast("Your Bench is full (5 players).");
+      afterMinorAction();
     });
     el.querySelectorAll("[data-retreat]").forEach(b => b.onclick = () => {
-      if (!G.retreat(battle, 0, Number(b.dataset.retreat)))
-        toast("Active player needs " + battle.sides[0].active.card.retreat + " Energy to retreat.");
-      renderBattle();
+      if (!G.retreat(battle, side, Number(b.dataset.retreat)))
+        toast("Your Active player needs " +
+          battle.sides[side].active.card.retreat + " Energy to retreat.");
+      afterMinorAction();
     });
     el.querySelectorAll("[data-special]").forEach(b => b.onclick = () => {
-      if (!G.playSpecial(battle, 0, Number(b.dataset.special), 0, cardById, battle.rng))
+      if (!G.playSpecial(battle, side, Number(b.dataset.special), 0, cardById, battle.rng))
         toast("That card cannot be played right now.");
-      renderBattle();
+      afterMinorAction();
     });
     const end = $("#end-turn");
     if (end) end.onclick = () => { G.endTurn(battle, battle.rng); afterPlayerAction(); };
+    const best = $("#practice-best");
+    if (best) best.onclick = () => playBestMove();
+    const auto = $("#auto-play-battle");
+    if (auto) auto.onchange = e => { autoPlay = e.target.checked; maybeAutoPlay(); };
     const done = $("#battle-done");
-    if (done) done.onclick = () => { battle = null; renderAll(); };
+    if (done) done.onclick = () => {
+      if (battleMode === "online") leaveRoom();
+      else { battle = null; renderAll(); }
+    };
     const packs = $("#battle-packs");
-    if (packs) packs.onclick = () => { battle = null; renderAll(); goTab("packs"); };
+    if (packs) packs.onclick = () => {
+      if (battleMode === "online") leaveRoom();
+      battle = null; renderAll(); goTab("packs");
+    };
+  }
+  function afterMinorAction() {
+    renderBattle();
+    if (battleMode === "online") uploadRoomState();
   }
   function afterPlayerAction() {
     renderBattle();
+    if (battleMode === "online") { uploadRoomState(); return; }
+    if (battleMode === "pass") { renderBattle(); return; }
     if (battle.winner === null && battle.current === 1) {
       setTimeout(() => {
         G.aiTakeTurn(battle, 1, cardById, battle.rng, battleTier);
         if (battle.current === 1 && battle.winner === null)
           G.endTurn(battle, battle.rng);
         renderBattle();
+        maybeAutoPlay();
       }, 650);
+    } else {
+      maybeAutoPlay();
     }
+  }
+  /* Auto play: the AI chooses and plays the best move for your side. */
+  function maybeAutoPlay() {
+    if (!autoPlay || !battle || battle.winner !== null) return;
+    if (battleMode === "online" || battleMode === "pass") return;
+    if (battle.current !== 0) return;
+    setTimeout(() => {
+      if (!autoPlay || !battle || battle.winner !== null ||
+          battle.current !== 0) return;
+      G.aiTakeTurn(battle, 0, cardById, battle.rng, "allstar");
+      if (battle.current === 0 && battle.winner === null)
+        G.endTurn(battle, battle.rng);
+      afterPlayerAction();
+    }, 700);
+  }
+  function playBestMove() {
+    const hint = G.bestMove(battle, 0);
+    if (!hint) return;
+    if (hint.action === "bench")
+      G.benchFromHand(battle, 0, hint.handIndex, cardById);
+    else if (hint.action === "attach")
+      G.attachEnergy(battle, 0, hint.targetIndex);
+    else if (hint.action === "attack") {
+      G.attack(battle, 0, hint.attackIndex, battle.rng);
+      afterPlayerAction();
+      return;
+    } else {
+      G.endTurn(battle, battle.rng);
+      afterPlayerAction();
+      return;
+    }
+    renderBattle();
   }
 
   /* ---------- Packs ---------- */
@@ -497,7 +844,7 @@
       '<div class="panel"><h2>Collection</h2>' +
       "<p>You own <strong>" + ownedCount + "</strong> different cards of " +
       (snap.cards.length + G.SPECIAL_CARDS.length) + " in the game, including " +
-      snap.counts.ebugs + " emergency backup goalies. Tap a card for detail. " +
+      snap.counts.ebugs + " emergency backup goalies. Tap a card for details. " +
       "Duplicates can be sold back for Pucks.</p>" +
       '<input id="coll-q" type="search" placeholder="Search player" value="' + esc(collectionFilter.q) + '">' +
       '<select id="coll-team"><option value="">All 32 teams</option>' +
@@ -636,7 +983,7 @@
         "real NHL stats. Goals, assists, shots and plus/minus for skaters; wins, saves, " +
         "goals against and shutouts for goalies. Injured players score 0, sick and " +
         "day-to-day players may be scratched, and trades update automatically when a " +
-        "player changes NHL teams. You play in a league table against 7 AI managers.</p>" +
+        "player changes NHL teams. You play in a league table against 7 CPU managers.</p>" +
         '<button class="btn" id="fantasy-start">Start my fantasy league</button></div>';
       $("#fantasy-start").onclick = () => { newFantasyLeague(); renderFantasy(); };
       return;
@@ -698,15 +1045,19 @@
     el.querySelectorAll("[data-fantasy-add]").forEach(b => b.onclick = () => {
       const id = b.dataset.fantasyAdd;
       if (f.roster.length >= 6) { toast("Roster is full. Drop a player first."); return; }
-      const cost = fantasyTradeCost(null);
+      const cost = f.injurySwapPending ? 0 : fantasyTradeCost(null);
       if (cost > save.pucks) { toast("Trade costs " + cost + " Pucks."); return; }
       save.pucks -= cost;
-      f.tradesUsed++;
+      if (f.injurySwapPending) f.injurySwapPending = false;
+      else f.tradesUsed++;
       f.roster.push(id);
       persist(); renderFantasy();
     });
     el.querySelectorAll("[data-fantasy-drop]").forEach(b => b.onclick = () => {
       const id = b.dataset.fantasyDrop;
+      const dropped = cardById[id];
+      if (dropped && dropped.status.state === "injured")
+        f.injurySwapPending = true;
       f.roster = f.roster.filter(x => x !== id);
       if (f.multiplierId === id) f.multiplierId = null;
       persist(); renderFantasy();
@@ -777,6 +1128,41 @@
   }
 
   /* ---------- Live NHL ---------- */
+
+  function gamesHtml() {
+    const games = snap.games || [];
+    if (!games.length) return "";
+    const live = games.filter(g => g.state === "LIVE" || g.state === "CRIT");
+    const today = new Date().toISOString().slice(0, 10);
+    const upcoming = games.filter(g =>
+      (g.state === "FUT" || g.state === "PRE") && g.date <= today);
+    const finals = games.filter(g => g.state === "OFF" || g.state === "FINAL")
+      .slice(-12).reverse();
+    const row = g => "<div><span class=\"badge\">" +
+      (g.state === "LIVE" ? "LIVE P" + (g.period || "")
+        : g.state === "OFF" || g.state === "FINAL" ? "Final"
+        : esc(new Date(g.startTimeUTC).toLocaleTimeString([],
+            { hour: "numeric", minute: "2-digit" }))) +
+      "</span> <strong>" + esc(g.away) + " " +
+      (g.awayScore == null ? "" : g.awayScore) + " at " + esc(g.home) + " " +
+      (g.homeScore == null ? "" : g.homeScore) + "</strong> " +
+      '<span class="muted">' + esc(g.date) + "</span></div>";
+    return '<div class="panel"><h3>Real NHL games</h3>' +
+      (live.length ? "<h4>Live now</h4>" + live.map(row).join("") : "") +
+      (upcoming.length ? "<h4>Coming up today</h4>" + upcoming.map(row).join("") : "") +
+      (finals.length ? "<h4>Recent finals</h4>" + finals.map(row).join("") : "") +
+      '<p class="muted">Real results feed each player\'s form. A player on a ' +
+      "hot streak crits and saves more often in Puck Clash; a cold player " +
+      "does so less often. Form comes from each player\'s last five real games.</p></div>";
+  }
+  function hotHtml() {
+    const hot = snap.cards.filter(c => c.form && c.form.label === "Hot")
+      .sort((a, b) => b.rating - a.rating).slice(0, 12);
+    if (!hot.length) return "";
+    return '<div class="panel"><h3>Hottest players right now</h3>' +
+      hot.map(c => "<div><strong>" + esc(c.name) + "</strong> " + esc(c.team) +
+        " " + formBadge(c) + "</div>").join("") + "</div>";
+  }
   function renderLive() {
     const el = $("#tab-live");
     const hurt = snap.cards.filter(c => c.status.state !== "healthy")
@@ -790,6 +1176,7 @@
       "<p>" + snap.counts.cards + " cards | " + snap.counts.injured + " injured | " +
       snap.counts.sick + " sick | " + snap.counts.dayToDay + " day-to-day | " +
       snap.counts.ebugs + " emergency backup goalies</p></div>" +
+      gamesHtml() + hotHtml() +
       '<div class="panel"><h3>Standings</h3><table>' +
       "<tr><th>Team</th><th>Division</th><th>W</th><th>L</th><th>OTL</th><th>PTS</th></tr>" +
       snap.teams.slice().sort((a, b) => b.points - a.points).map(t =>
@@ -821,40 +1208,112 @@
   function renderHelp() {
     $("#tab-help").innerHTML =
       '<div class="panel"><h2>How to play</h2>' +
-      "<h3>The loop</h3><p>Win matches to earn <strong>Pucks</strong>. Spend Pucks on " +
-      "random <strong>3, 5 and 7 card packs</strong>. Open packs to see what you got, " +
-      "build a stronger deck under the salary cap, and win harder matches for more Pucks.</p>" +
-      "<h3>Matches</h3><p>40-card deck: 16 players, 14 Shift Energy, 10 Play or " +
-      "Multiplier cards. Start with 7 cards, 1 Active player and up to 5 on the Bench. " +
-      "Each turn: bench players, attach 1 Energy, play 1 Play card, then attack. " +
-      "Knock Out opposing players to score Goals. First to <strong>4 Goals</strong> wins; " +
-      "a Legendary star is worth 2 Goals. No attacking in the opening round. " +
-      "Weakness and resistance are a flat +20 and -20 damage. Goalies take 20 less " +
-      "damage while fresh, but get Fatigued after 3 straight turns Active. " +
-      "After 24 rounds, most Goals wins, then most damage dealt.</p>" +
-      "<h3>Random chance and NHL stat rolls</h3><p>Pack rolls, shuffles and coin flips " +
-      "use a crypto-secure random generator with unbiased integer rolls. Pack openings " +
-      "commit a hash of the roll seed before the reveal and show the seed after, so " +
-      "rolls can be checked. In battle, real NHL stats set the odds: crit chance comes " +
-      "from shooting percentage, goalie save chance from save percentage, and faceoff " +
-      "draws from faceoff percentage. Every Stat Roll is shown in the battle log.</p>" +
-      "<h3>Multiplier cards</h3><p>Multiplier cards attach to a player: Double Shift " +
-      "(1.5x next attack), Hat Trick Multiplier (2x next attack on a 50% Stat Roll), " +
-      "Save Multiplier (halve next damage taken), Fantasy Multiplier (1.25x fantasy " +
-      "points for a round) and Puck Multiplier (1.5x Pucks if you win). One Multiplier " +
-      "per player, and they never stack.</p>" +
-      "<h3>Live NHL updates</h3><p>Cards are built from live NHL data for every player " +
-      "on all 32 teams, plus all 33 emergency backup goalies wearing No. 00. Stats, " +
-      "team after a trade, injury and sickness status auto-update on every server sync. " +
-      "Injured players stay playable with -10 HP and score 0 in fantasy. Sick and " +
-      "day-to-day players take a first-attack penalty and may be scratched in fantasy.</p>" +
-      "<h3>Fantasy hockey league</h3><p>Draft 3 forwards, 2 defensemen and 1 goalie " +
-      "under the salary cap and play rounds against 7 AI managers. Scoring: goal 4, " +
-      "assist 2.5, shot 0.5, plus/minus 0.5; goalie win 4, save 0.2, goal against -1.5, " +
-      "shutout +4. First trade each round is free, injured swaps are always free.</p>" +
-      "<h3>Balance</h3><p>Card power is capped by Energy cost, deck Cap Hit is capped, " +
-      "and AI opponents use the same rules and cap with no rigged draws. Difficulty " +
-      "comes from deck quality and decisions only.</p></div>";
+      "<h3>Your first match, step by step</h3>" +
+      "<ol>" +
+      "<li>Open the <strong>Play</strong> tab. New players start with 250 Pucks " +
+      "and a ready-made deck.</li>" +
+      "<li>Start with <strong>Practice</strong> if this is your first game. " +
+      "It explains every turn and can play the best move for you.</li>" +
+      "<li>Your Active player stands in front. Up to 5 more players wait on " +
+      "your Bench. Nobody may attack in the opening round, so use it to set " +
+      "your lines.</li>" +
+      "<li>On your turn, move players from your hand to the Bench, attach " +
+      "<strong>1 Shift Energy</strong> to a player, and play up to " +
+      "<strong>1 Play card</strong>.</li>" +
+      "<li>When your Active player has enough Energy, attack. Damage lowers " +
+      "the opposing Active player's HP. At 0 HP that player is " +
+      "<strong>Knocked Out</strong> and you score a <strong>Goal</strong>.</li>" +
+      "<li>First to <strong>4 Goals</strong> wins. A Legendary star is worth " +
+      "2 Goals when Knocked Out, so protect yours and hunt theirs.</li>" +
+      "<li>Win Pucks, open packs on the <strong>Packs</strong> tab, and build " +
+      "a stronger deck under the salary cap.</li>" +
+      "</ol>" +
+      "<h3>Rules</h3>" +
+      "<ul>" +
+      "<li>Your deck has 40 cards: 16 players, 14 Shift Energy, and up to 10 " +
+      "Play or Multiplier cards. One copy of each player, at most 2 copies of " +
+      "each Play or Multiplier card, at least 1 goalie and at most 2.</li>" +
+      "<li>The combined Cap Hit of your 16 players must stay at or under " +
+      "<strong>2,600 Pucks</strong>. Stars cost more, so every deck makes " +
+      "real choices.</li>" +
+      "<li>You draw 7 cards to start and 1 card each turn. If your opening " +
+      "hand has no player, you redraw for free.</li>" +
+      "<li>Weakness adds 20 damage and resistance subtracts 20. The cycle is " +
+      "Skill, Speed, Power, Defense, back to Skill. Goalies resist Power " +
+      "and are weak to Skill.</li>" +
+      "<li>Goalies take 20 less damage while fresh, with at least 10 always " +
+      "getting through. After 3 straight turns as the Active player, a " +
+      "goalie is Fatigued and loses that protection until he rests.</li>" +
+      "<li>Retreating swaps your Active player with a Bench player and " +
+      "discards Energy equal to the retreat cost.</li>" +
+      "<li>If 24 rounds pass, the player with more Goals wins. If Goals are " +
+      "tied, the player who dealt more damage wins.</li>" +
+      "<li>Injured players stay playable with 10 less HP. Sick and " +
+      "day-to-day players deal 10 less damage with their first attack.</li>" +
+      "</ul>" +
+      "<h3>Ways to play</h3>" +
+      "<ul>" +
+      "<li><strong>Against the CPU:</strong> Rookie, Pro and All-Star " +
+      "opponents. Harder CPU players build stronger decks and make better " +
+      "decisions. They follow the same rules and salary cap, with no " +
+      "rigged draws.</li>" +
+      "<li><strong>Practice and training:</strong> a gentle CPU opponent, a " +
+      "hint on every turn, and a Play Best Move button. No Pucks are won " +
+      "or lost.</li>" +
+      "<li><strong>Pass and play:</strong> two people take turns on one " +
+      "device.</li>" +
+      "<li><strong>Online:</strong> create a room, share the six-character " +
+      "code, and play from two devices. Each player uses their own deck.</li>" +
+      "<li><strong>Auto play:</strong> turn it on and the AI picks the best " +
+      "card and plays your turns for you. Turn it off at any time to take " +
+      "over.</li>" +
+      "</ul>" +
+      "<h3>Packs, Pucks and Multipliers</h3>" +
+      "<p>Pucks are the game's currency. They are earned only: Rookie win " +
+      "70, Pro win 110, All-Star win 160, online win 120, any loss 25, and " +
+      "50 free each day. Pucks cannot be bought with real money. Packs cost " +
+      "60 Pucks for 3 cards, 100 for 5, and 140 for 7. Tap each card to " +
+      "reveal it. The last card in a 5 or 7 card pack is Rare or better, " +
+      "and an All-Star or Legendary card is guaranteed within 10 packs. " +
+      "Duplicates sell back for 10% of their Cap Hit.</p>" +
+      "<p>Multiplier cards attach to a player: Double Shift (1.5x next " +
+      "attack), Hat Trick Multiplier (2x next attack on a 50% roll), Save " +
+      "Multiplier (half the next damage taken), Fantasy Multiplier (1.25x " +
+      "fantasy points for a round), and Puck Multiplier (1.5x Pucks if " +
+      "you win). One Multiplier per player, and they never stack.</p>" +
+      "<h3>Random chance, real stats and real games</h3>" +
+      "<p>Pack rolls, shuffles and coin flips use a crypto-secure random " +
+      "generator with unbiased integer rolls. Each pack opening commits a " +
+      "hash of its roll seed before the reveal and shows the seed after, " +
+      "so the rolls can be checked.</p>" +
+      "<p>In battle, real NHL statistics set the odds. Critical-hit chance " +
+      "comes from shooting percentage, goalie save chance from save " +
+      "percentage, and faceoff draws from faceoff percentage. On top of " +
+      "that, each player's <strong>form</strong> from his last five real " +
+      "NHL games shifts the odds: a hot player crits and saves more " +
+      "often, a cold player less often. Every roll is printed in the " +
+      "battle log with the odds and the form behind it.</p>" +
+      "<h3>Live NHL data</h3>" +
+      "<p>There is a card for every player on all 32 NHL teams, plus all " +
+      "33 emergency backup goalies wearing No. 00. The server re-syncs " +
+      "every 30 minutes: statistics, the team a traded player now plays " +
+      "for, injury and sickness status, real game scores, and recent " +
+      "form. The Live NHL tab shows live games, recent finals, the " +
+      "hottest players, standings, injuries and transactions.</p>" +
+      "<h3>Fantasy hockey league</h3>" +
+      "<p>Draft 3 forwards, 2 defensemen and 1 goalie under a 1,500 Puck " +
+      "cap, then play rounds against 7 CPU managers. Each round simulates " +
+      "3 games from real per-game rates. Scoring: goal 4, assist 2.5, " +
+      "shot 0.5, plus/minus 0.5; goalie win 4, save 0.2, goal against " +
+      "-1.5, shutout +4. Injured players score 0. Sick and day-to-day " +
+      "players may be scratched. The first trade each round is free, " +
+      "injured swaps are always free, and later trades cost 35 Pucks.</p>" +
+      "<h3>Accounts</h3>" +
+      "<p>Guest play saves on this device only. Create an account with a " +
+      "username and password and your Pucks, collection, deck and fantasy " +
+      "league save to the server, ready on every device where you sign " +
+      "in. There is no password recovery, so keep your password safe.</p>" +
+      "</div>";
   }
 
   loadData().catch(err => {

@@ -67,3 +67,34 @@ card pool. At the 2026-12-19 sync: mirror matches split about
 against a Pro deck going first, and a Pro deck won about 54%
 against an All-Star deck going first, over about 16 rounds a match.
 Difficulty comes from deck quality and AI decisions only.
+
+## Modes (1.1.0)
+- Against the CPU: Rookie, Pro and All-Star opponents under the same
+  rules and salary cap.
+- Practice and training: gentle CPU opponent, a hint on every turn
+  from the same best-move logic auto play uses, and a Play Best Move
+  button. No Pucks are won or lost.
+- Pass and play: two people alternate turns on one device.
+- Online: a six-character room code. Each player submits their own
+  deck; the host creates the battle; after every action the player
+  whose turn it is uploads the new state and the other player polls
+  for it. Rooms expire after two hours without activity. An online
+  win pays 120 Pucks.
+- Auto play: the AI picks the best card and plays your turns at
+  All-Star decision quality. It can be turned off mid-match.
+
+## Real games and form RNG (1.1.0)
+- The server syncs the NHL scoreboard (recent finals, live games,
+  upcoming games) and every rostered player's last five real games.
+- Form is Hot, Warm, Steady or Cold, with a capped modifier that
+  shifts crit chance for skaters and save chance for goalies.
+  The battle log prints the roll, the odds and the form summary.
+
+## Accounts (1.1.0)
+- Optional username and password accounts. Passwords are stored as
+  PBKDF2-HMAC-SHA256 hashes with per-account salts; session tokens
+  are stored only as hashes and expire after 90 days.
+- The saved game (Pucks, collection, deck, fantasy league) syncs to
+  the server, so it follows the player across devices.
+- Guest play needs no account and saves on the device only.
+- There is no password recovery.

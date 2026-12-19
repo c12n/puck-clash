@@ -220,18 +220,21 @@
   /* ---------------- Stat-driven RNG ----------------
      Real NHL percentages set the odds; the RNG only rolls them.
      Every roll is returned so the battle log can show it. */
+  function formModifier(card) {
+    // Recent real-game form from the server sync (last five NHL games).
+    return (card.form && card.form.modifier) || 0;
+  }
   function critChance(card) {
     const s = card.stats || {};
     if (card.position === "G") return 0.05;
-    const gp = Math.max(s.gamesPlayed || 0, 1);
     const shooting = s.shots ? s.goals / s.shots : 0.09;
-    return clamp(0.04 + shooting * 0.9, 0.05, 0.28);
+    return clamp(0.04 + shooting * 0.9 + formModifier(card), 0.03, 0.34);
   }
   function saveChance(card) {
     const s = card.stats || {};
     if (card.position !== "G") return 0;
     const sv = s.savePercentage || 0.900;
-    return clamp((sv - 0.860) * 4.5, 0.05, 0.42);
+    return clamp((sv - 0.860) * 4.5 + formModifier(card), 0.03, 0.48);
   }
   function faceoffChance(card) {
     const s = card.stats || {};
@@ -516,7 +519,10 @@
       if (roll < p) {
         damage += 20;
         notes.push("Crit Stat Roll " + Math.round(roll * 100) + " vs " +
-                   Math.round(p * 100) + "% (shooting): +20 damage.");
+                   Math.round(p * 100) + "% (shooting" +
+                   (attacker.card.form ? ", " + attacker.card.form.label.toLowerCase() +
+                    " form: " + attacker.card.form.summary : "") +
+                   "): +20 damage.");
       } else {
         notes.push("Crit Stat Roll " + Math.round(roll * 100) + " vs " +
                    Math.round(p * 100) + "% (shooting): no crit.");
@@ -544,7 +550,10 @@
       if (roll < p) {
         damage = Math.max(10, damage - 30);
         notes.push("Save Stat Roll " + Math.round(roll * 100) + " vs " +
-                   Math.round(p * 100) + "% (save %): damage reduced.");
+                   Math.round(p * 100) + "% (save %" +
+                   (defender.card.form ? ", " + defender.card.form.label.toLowerCase() +
+                    " form: " + defender.card.form.summary : "") +
+                   "): damage reduced.");
       } else {
         notes.push("Save Stat Roll " + Math.round(roll * 100) + " vs " +
                    Math.round(p * 100) + "% (save %): no save.");
@@ -840,6 +849,46 @@
     attack(state, s, choice.i, rng);
   }
 
+
+  /* The best move the AI can see right now, for practice hints and
+     for explaining auto play. Public information only. */
+  function bestMove(state, s) {
+    const side = state.sides[s], foe = state.sides[1 - s];
+    if (state.winner !== null || !side.active) return null;
+    const benchable = side.hand.findIndex(c => c.kind === "player");
+    if (benchable >= 0 && side.bench.length < BALANCE.benchMax) {
+      return { action: "bench", handIndex: benchable,
+               text: "Put a player from your hand on the Bench so you always have a replacement ready." };
+    }
+    const hasEnergy = side.hand.some(c => c.kind === "energy");
+    if (hasEnergy && !side.energyAttachedThisTurn) {
+      const targets = allInPlay(side);
+      let best = 0, bestScore = -1;
+      targets.forEach((p, i) => {
+        const nextCost = Math.min.apply(null,
+          p.card.attacks.filter(a => a.cost > p.energy).map(a => a.cost).concat([99]));
+        const score = p.card.rating - (nextCost === 99 ? 40 : 0) +
+          (i === 0 ? 12 : 0);
+        if (score > bestScore) { bestScore = score; best = i; }
+      });
+      return { action: "attach", targetIndex: best,
+               text: "Attach Shift Energy to " + targets[best].card.name + "." };
+    }
+    const affordable = side.active.card.attacks
+      .map((a, i) => ({ a: a, i: i }))
+      .filter(x => side.active.energy >= x.a.cost)
+      .sort((x, y) => y.a.damage - x.a.damage);
+    if (affordable.length && !(state.turn === 0)) {
+      const ko = foe.active && affordable[0].a.damage >= foe.active.hp;
+      return { action: "attack", attackIndex: affordable[0].i,
+               text: "Attack with " + affordable[0].a.name + " for " +
+                     affordable[0].a.damage + " damage" +
+                     (ko ? ". That scores a Goal." : ".") };
+    }
+    return { action: "endTurn",
+             text: "End your turn. You draw a card at the start of your next turn." };
+  }
+
   /* ---------------- Fantasy ---------------- */
   const FANTASY_SCORING = {
     goal: 4, assist: 2.5, shot: 0.5, plusMinus: 0.5,
@@ -918,7 +967,7 @@
     BALANCE, PACK_ODDS, GUARANTEED_ODDS, MULTIPLIERS, PLAYS,
     SPECIAL_CARDS, SPECIAL_BY_ID, isSpecial, AI_TIERS, FANTASY_SCORING,
     SeededRNG, SecureRNG, makeRng, rollPack,
-    critChance, saveChance, faceoffChance,
+    critChance, saveChance, faceoffChance, formModifier, bestMove,
     deckSalary, validateDeck, buildAutoDeck,
     newBattle, attack, endTurn, attachEnergy, benchFromHand,
     retreat, playSpecial, aiTakeTurn, allInPlay,

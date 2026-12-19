@@ -27,6 +27,11 @@ import json
 import math
 import os
 import re
+import hashlib
+import hmac
+import re
+import secrets
+import string
 import threading
 import time
 import unicodedata
@@ -41,9 +46,10 @@ WEB_DIR = ROOT / "web"
 DATA_DIR = Path(os.environ.get("PUCKCLASH_DATA", ROOT / "data"))
 SNAPSHOT = DATA_DIR / "cards.json"
 HISTORY = DATA_DIR / "history.json"
+ACCOUNTS = DATA_DIR / "accounts.json"
 SYNC_MINUTES = int(os.environ.get("PUCKCLASH_SYNC_MINUTES", "30"))
 PORT = int(os.environ.get("PUCKCLASH_PORT", "8920"))
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 NHL = "https://api-web.nhle.com/v1"
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl"
@@ -362,6 +368,88 @@ def parse_transactions(payload, limit=60):
     return out
 
 
+def player_form(player, last5):
+    """Recent real-game form from the player's last five NHL games.
+
+    Returns a small, capped modifier that feeds the stat rolls:
+    hot players crit and save more often, cold players less often.
+    """
+    if not last5:
+        return {"label": "Steady", "games": 0, "modifier": 0.0,
+                "summary": "No recent games"}
+    if player.get("positionCode") == "G":
+        saves = sum(g.get("shotsAgainst", 0) - g.get("goalsAgainst", 0)
+                    for g in last5)
+        shots = sum(g.get("shotsAgainst", 0) for g in last5)
+        wins = sum(1 for g in last5 if g.get("decision") == "W")
+        sv = saves / shots if shots else 0.900
+        modifier = clamp((sv - 0.900) * 1.6, -0.05, 0.08)
+        label = "Hot" if sv >= 0.925 else "Cold" if sv < 0.885 else "Steady"
+        return {"label": label, "games": len(last5), "wins": wins,
+                "savePercentage": round(sv, 3),
+                "modifier": round(modifier, 3),
+                "summary": "%dW in last %d, SV%% %.3f" % (wins, len(last5), sv)}
+    points = sum(g.get("points", 0) for g in last5)
+    goals = sum(g.get("goals", 0) for g in last5)
+    ppg = points / len(last5)
+    season_ppg = (player.get("points", 0) / player["gamesPlayed"]
+                  if player.get("gamesPlayed") else 0)
+    modifier = clamp((ppg - 0.6) * 0.03 + (ppg - season_ppg) * 0.02,
+                     -0.04, 0.08)
+    if points == 0:
+        label = "Cold"
+    elif ppg >= 1.2:
+        label = "Hot"
+    elif ppg >= 0.7:
+        label = "Warm"
+    else:
+        label = "Steady"
+    return {"label": label, "games": len(last5), "points": points,
+            "goals": goals, "modifier": round(modifier, 3),
+            "summary": "%d pts in last %d games" % (points, len(last5))}
+
+
+def fetch_forms(players):
+    """Last-five-games form for rostered players who have played."""
+    targets = [p for p in players.values()
+               if p.get("onRoster") and p.get("gamesPlayed", 0) >= 3
+               and str(p["id"]).isdigit()]
+    def one(player):
+        try:
+            landing = fetch_json("%s/player/%s/landing" % (NHL, player["id"]),
+                                 timeout=12)
+            return player["id"], player_form(player, landing.get("last5Games"))
+        except Exception:
+            return player["id"], None
+    forms = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for pid, form in pool.map(one, targets):
+            if form:
+                forms[pid] = form
+    return forms
+
+
+def parse_scoreboard(payload):
+    """Real NHL games: recent finals, live games and upcoming games."""
+    games = []
+    for day in payload.get("gamesByDate", []):
+        for g in day.get("games", []):
+            period = g.get("periodDescriptor") or {}
+            games.append({
+                "id": g.get("id"), "date": day.get("date"),
+                "startTimeUTC": g.get("startTimeUTC"),
+                "state": g.get("gameState"),
+                "period": period.get("number"),
+                "periodType": period.get("periodType"),
+                "away": g["awayTeam"]["abbrev"],
+                "home": g["homeTeam"]["abbrev"],
+                "awayScore": g["awayTeam"].get("score"),
+                "homeScore": g["homeTeam"].get("score"),
+                "venue": (g.get("venue") or {}).get("default", ""),
+            })
+    return games
+
+
 def sync():
     """Fetch everything and build a fresh snapshot dict."""
     standings = fetch_json(NHL + "/standings/now")
@@ -452,20 +540,38 @@ def sync():
     except Exception as exc:
         errors.append("transactions: %s" % exc)
 
+    games = []
+    try:
+        games = parse_scoreboard(fetch_json(NHL + "/scoreboard/now"))
+    except Exception as exc:
+        errors.append("scoreboard: %s" % exc)
+    forms = {}
+    try:
+        forms = fetch_forms(players)
+    except Exception as exc:
+        errors.append("form: %s" % exc)
+
     cards = []
     for p in players.values():
         status = injuries.get(norm_name(p["name"]))
-        cards.append(make_card(p, teams[p["team"]], status))
+        card = make_card(p, teams[p["team"]], status)
+        card["form"] = forms.get(p["id"], {"label": "Steady", "games": 0,
+                                           "modifier": 0.0,
+                                           "summary": "No recent games"})
+        cards.append(card)
 
     for abbrev, name in EBUGS:
         if any(c["team"] == abbrev and c["position"] == "G"
                and norm_name(c["name"]) == norm_name(name) for c in cards):
             continue  # already a real roster card for that team
-        cards.append(make_card({
+        ebug = make_card({
             "id": "ebug-%s-%s" % (abbrev.lower(), norm_name(name)),
             "name": name, "positionCode": "G", "sweaterNumber": "00",
             "isEbug": True, "onRoster": True,
-        }, teams[abbrev]))
+        }, teams[abbrev])
+        ebug["form"] = {"label": "Steady", "games": 0, "modifier": 0.0,
+                        "summary": "Emergency backup: no recent games"}
+        cards.append(ebug)
 
     cards.sort(key=lambda c: (-c["rating"], c["name"]))
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -477,6 +583,7 @@ def sync():
         "teams": sorted(teams.values(), key=lambda t: t["name"]),
         "cards": cards,
         "transactions": transactions,
+        "games": games,
         "counts": {
             "teams": len(teams),
             "cards": len(cards),
@@ -486,6 +593,9 @@ def sync():
             "sick": sum(1 for c in cards if c["status"]["state"] == "sick"),
             "dayToDay": sum(1 for c in cards
                             if c["status"]["state"] == "dayToDay"),
+            "liveGames": sum(1 for g in games if g["state"] == "LIVE"),
+            "hotPlayers": sum(1 for c in cards
+                              if c.get("form", {}).get("label") == "Hot"),
         },
         "syncErrors": errors,
     }
@@ -558,6 +668,177 @@ def sync_loop():
         time.sleep(SYNC_MINUTES * 60)
 
 
+# --- Accounts ----------------------------------------------------------
+# Username and password accounts with server-side saves, so a player's
+# collection, Pucks, deck and fantasy league follow them across
+# devices. Passwords are stored as PBKDF2-HMAC-SHA256 hashes with a
+# per-account salt. Session tokens are stored only as hashes.
+# Guest play needs no account.
+ACCOUNTS_LOCK = threading.Lock()
+SESSION_TTL_SECONDS = 90 * 24 * 60 * 60
+LOGIN_ATTEMPTS = {}
+
+
+def _load_accounts():
+    if ACCOUNTS.exists():
+        try:
+            return json.loads(ACCOUNTS.read_text())
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_accounts(data):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = ACCOUNTS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(ACCOUNTS)
+
+
+def _hash_password(password, salt_hex):
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"),
+        bytes.fromhex(salt_hex), 200_000).hex()
+
+
+def _new_session(account):
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    account.setdefault("sessions", {})[token_hash] = (
+        time.time() + SESSION_TTL_SECONDS)
+    return token
+
+
+def register_account(username, password):
+    username = (username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,24}", username):
+        return None, ("Username must be 3 to 24 characters: letters, "
+                      "numbers, dots, dashes or underscores.")
+    if not password or len(password) < 8:
+        return None, "Password must be at least 8 characters."
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        key = username.lower()
+        if key in data:
+            return None, "That username is taken."
+        salt = secrets.token_hex(16)
+        account = {
+            "username": username, "salt": salt,
+            "passwordHash": _hash_password(password, salt),
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+            "save": None, "saveVersion": 0, "sessions": {},
+        }
+        token = _new_session(account)
+        data[key] = account
+        _save_accounts(data)
+        return {"username": username, "token": token, "save": None,
+                "saveVersion": 0}, None
+
+
+def login_account(username, password, client_ip):
+    key = (username or "").strip().lower()
+    now = time.time()
+    attempts = [t for t in LOGIN_ATTEMPTS.get(client_ip, [])
+                if now - t < 300]
+    if len(attempts) >= 10:
+        return None, "Too many sign-in attempts. Wait five minutes."
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        account = data.get(key)
+        ok = bool(account) and hmac.compare_digest(
+            account["passwordHash"],
+            _hash_password(password or "", account["salt"]))
+        if not ok:
+            attempts.append(now)
+            LOGIN_ATTEMPTS[client_ip] = attempts
+            return None, "Incorrect username or password."
+        token = _new_session(account)
+        _save_accounts(data)
+        return {"username": account["username"], "token": token,
+                "save": account.get("save"),
+                "saveVersion": account.get("saveVersion", 0)}, None
+
+
+def account_for_token(token):
+    if not token:
+        return None, None, None
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    data = _load_accounts()
+    for key, account in data.items():
+        expiry = account.get("sessions", {}).get(token_hash)
+        if expiry and expiry > time.time():
+            return key, account, data
+    return None, None, None
+
+
+# --- Multiplayer rooms -------------------------------------------------
+# Human against human over the internet. The server is a relay: each
+# player uploads their deck, the host creates the battle, and after
+# every action the player whose turn it is uploads the new battle
+# state. The other player polls for it. Rooms live in memory and
+# expire after two hours without activity.
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
+ROOM_TTL_SECONDS = 2 * 60 * 60
+
+
+def _room_view(room, side):
+    return {
+        "code": room["code"],
+        "you": side,
+        "players": [{"name": pl["name"], "ready": pl["deck"] is not None}
+                    for pl in room["players"]],
+        "state": room["state"],
+        "version": room["version"],
+        "started": room["state"] is not None,
+    }
+
+
+def _prune_rooms():
+    cutoff = time.time() - ROOM_TTL_SECONDS
+    for code in [c for c, r in ROOMS.items() if r["updatedAt"] < cutoff]:
+        del ROOMS[code]
+
+
+def create_room(name):
+    with ROOMS_LOCK:
+        _prune_rooms()
+        alphabet = string.ascii_uppercase + string.digits
+        code = "".join(secrets.choice(alphabet) for _ in range(6))
+        while code in ROOMS:
+            code = "".join(secrets.choice(alphabet) for _ in range(6))
+        token = secrets.token_urlsafe(24)
+        ROOMS[code] = {
+            "code": code, "updatedAt": time.time(), "version": 0,
+            "state": None,
+            "players": [{"name": name or "Player 1", "token": token,
+                         "deck": None}],
+        }
+        return code, token, 0
+
+
+def join_room(code, name):
+    with ROOMS_LOCK:
+        room = ROOMS.get(code)
+        if room is None:
+            return None, None, "Room not found. Check the code."
+        if len(room["players"]) >= 2:
+            return None, None, "That room already has two players."
+        token = secrets.token_urlsafe(24)
+        room["players"].append({"name": name or "Player 2",
+                                 "token": token, "deck": None})
+        room["updatedAt"] = time.time()
+        room["version"] += 1
+        return room, token, None
+
+
+def room_side(room, token):
+    for i, pl in enumerate(room["players"]):
+        if token and secrets.compare_digest(pl["token"], token):
+            return i
+    return None
+
+
 MIME = {".html": "text/html; charset=utf-8",
         ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8",
@@ -579,13 +860,130 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Room-Token, X-Auth-Token")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self):
         self._send(204, b"", "text/plain")
+
+    def _json_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 2_000_000:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return {}
+
+    def _room(self, code):
+        room = ROOMS.get(code)
+        if room is None:
+            self._send(404, json.dumps({"error": "Room not found."}),
+                       "application/json")
+            return None, None
+        side = room_side(room, self.headers.get("X-Room-Token", ""))
+        if side is None:
+            self._send(403, json.dumps({"error": "Bad room token."}),
+                       "application/json")
+            return None, None
+        return room, side
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        body = self._json_body()
+        if path == "/api/auth/register":
+            result, error = register_account(body.get("username"),
+                                             body.get("password"))
+            if error:
+                return self._send(400, json.dumps({"error": error}),
+                                  "application/json")
+            return self._send(200, json.dumps(result), "application/json")
+        if path == "/api/auth/login":
+            result, error = login_account(
+                body.get("username"), body.get("password"),
+                self.client_address[0])
+            if error:
+                return self._send(401, json.dumps({"error": error}),
+                                  "application/json")
+            return self._send(200, json.dumps(result), "application/json")
+        if path in ("/api/auth/logout", "/api/save"):
+            token = self.headers.get("X-Auth-Token", "")
+            with ACCOUNTS_LOCK:
+                key, account, data = account_for_token(token)
+                if account is None:
+                    return self._send(401, json.dumps(
+                        {"error": "Sign in first."}), "application/json")
+                if path == "/api/auth/logout":
+                    token_hash = hashlib.sha256(token.encode()).hexdigest()
+                    account.get("sessions", {}).pop(token_hash, None)
+                    _save_accounts(data)
+                    return self._send(200, json.dumps({"ok": True}),
+                                      "application/json")
+                save = body.get("save")
+                if not isinstance(save, dict):
+                    return self._send(400, json.dumps(
+                        {"error": "Missing save data."}),
+                        "application/json")
+                account["save"] = save
+                account["saveVersion"] = account.get("saveVersion", 0) + 1
+                _save_accounts(data)
+                return self._send(200, json.dumps(
+                    {"ok": True, "saveVersion": account["saveVersion"]}),
+                    "application/json")
+        if path == "/api/rooms":
+            code, token, side = create_room(body.get("name"))
+            return self._send(200, json.dumps(
+                {"code": code, "token": token, "side": side}),
+                "application/json")
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms":
+            code, action = parts[2].upper(), parts[3]
+            if action == "join":
+                room, token, error = join_room(code, body.get("name"))
+                if error:
+                    return self._send(400, json.dumps({"error": error}),
+                                      "application/json")
+                return self._send(200, json.dumps(
+                    {"code": code, "token": token, "side": 1}),
+                    "application/json")
+            room, side = self._room(code)
+            if room is None:
+                return
+            with ROOMS_LOCK:
+                if action == "deck":
+                    room["players"][side]["deck"] = body.get("deck")
+                elif action == "state":
+                    state = body.get("state")
+                    if state is None:
+                        return self._send(400, json.dumps(
+                            {"error": "Missing state."}), "application/json")
+                    if body.get("baseVersion") != room["version"]:
+                        return self._send(409, json.dumps(
+                            {"error": "State changed. Refresh.",
+                             "version": room["version"]}),
+                            "application/json")
+                    # Only the player whose turn just ended, or the host
+                    # creating the battle, may upload a new state.
+                    current = room["state"]["current"] if room["state"] else 0
+                    if room["state"] is not None and current != side:
+                        return self._send(403, json.dumps(
+                            {"error": "It is not your turn."}),
+                            "application/json")
+                    room["state"] = state
+                else:
+                    return self._send(404, json.dumps(
+                        {"error": "Unknown room action."}),
+                        "application/json")
+                room["version"] += 1
+                room["updatedAt"] = time.time()
+                view = _room_view(room, side)
+                view["decks"] = [pl["deck"] for pl in room["players"]]
+            return self._send(200, json.dumps(view), "application/json")
+        return self._send(404, json.dumps({"error": "not found"}),
+                          "application/json")
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -611,6 +1009,31 @@ class Handler(BaseHTTPRequestHandler):
                 "generatedAt": snap.get("generatedAt"),
                 "transactions": snap.get("transactions", [])}),
                 "application/json")
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "rooms":
+            room, side = self._room(parts[2].upper())
+            if room is None:
+                return
+            with ROOMS_LOCK:
+                view = _room_view(room, side)
+                view["decks"] = [pl["deck"] for pl in room["players"]]
+            return self._send(200, json.dumps(view), "application/json")
+        if path == "/api/me":
+            key, account, data = account_for_token(
+                self.headers.get("X-Auth-Token", ""))
+            if account is None:
+                return self._send(401, json.dumps(
+                    {"error": "Sign in first."}), "application/json")
+            return self._send(200, json.dumps({
+                "username": account["username"],
+                "save": account.get("save"),
+                "saveVersion": account.get("saveVersion", 0)}),
+                "application/json")
+        if path == "/api/games":
+            snap = STORE.snapshot or {}
+            return self._send(200, json.dumps({
+                "generatedAt": snap.get("generatedAt"),
+                "games": snap.get("games", [])}), "application/json")
         if path == "/api/history":
             body = HISTORY.read_text() if HISTORY.exists() else "[]"
             return self._send(200, body, "application/json")

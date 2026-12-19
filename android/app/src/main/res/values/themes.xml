@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Material 3 Expressive styling: extra-large shapes, tonal colour
+     roles and emphasized type. Dynamic colour from the device
+     wallpaper is applied at runtime in MainActivity. -->
+<resources>
+    <style name="Theme.PuckClash" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#7FD0FF</item>
+        <item name="colorOnPrimary">#00344F</item>
+        <item name="colorSecondaryContainer">#123A5C</item>
+        <item name="colorOnSecondaryContainer">#D6EEFF</item>
+        <item name="colorSurface">#071A2E</item>
+        <item name="colorOnSurface">#F2F7FC</item>
+        <item name="android:windowBackground">#071A2E</item>
+        <item name="android:statusBarColor">#071A2E</item>
+        <item name="android:navigationBarColor">#071A2E</item>
+        <item name="shapeAppearanceSmallComponent">@style/Shape.PuckClash.Small</item>
+        <item name="shapeAppearanceMediumComponent">@style/Shape.PuckClash.Medium</item>
+        <item name="shapeAppearanceLargeComponent">@style/Shape.PuckClash.Large</item>
+    </style>
+    <style name="Shape.PuckClash.Small" parent="ShapeAppearance.Material3.SmallComponent">
+        <item name="cornerSize">12dp</item>
+    </style>
+    <style name="Shape.PuckClash.Medium" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerSize">20dp</item>
+    </style>
+    <style name="Shape.PuckClash.Large" parent="ShapeAppearance.Material3.LargeComponent">
+        <item name="cornerSize">28dp</item>
+    </style>
+</resources>

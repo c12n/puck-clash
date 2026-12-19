@@ -161,3 +161,106 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 16px 34px; color: var(--m
   nav#tabs { top: 64px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); }
 }
+
+/* ---- Liquid Glass (Apple platforms) + Material 3 Expressive ----
+   Translucent glass surfaces with specular edge highlights and
+   backdrop blur, paired with Material 3 Expressive shape, colour
+   and type tokens: extra-large corner radii, tonal surfaces,
+   emphasized pill buttons and springy state changes. Native shells
+   add real Liquid Glass on iOS and a Material 3 theme on Android. */
+:root {
+  --glass: rgba(18, 58, 92, .55);
+  --glass-strong: rgba(23, 70, 110, .72);
+  --glass-edge: rgba(255, 255, 255, .28);
+  --m3-primary: #7fd0ff;
+  --m3-on-primary: #00344f;
+  --m3-secondary-container: rgba(55, 182, 255, .18);
+  --m3-shape-xl: 28px;
+  --m3-shape-l: 20px;
+  --m3-shape-m: 16px;
+}
+body {
+  background:
+    radial-gradient(1100px 600px at 85% -10%, #14507f 0%, transparent 60%),
+    radial-gradient(900px 700px at -10% 30%, #0d3a63 0%, transparent 55%),
+    linear-gradient(180deg, #08233d, var(--bg) 320px);
+  background-attachment: fixed;
+}
+header, nav#tabs {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border-bottom: 1px solid var(--glass-edge);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 8px 32px rgba(0,0,0,.28);
+}
+header { flex-wrap: wrap; }
+#account {
+  flex: 1 1 100%; display: flex; gap: 6px; align-items: center;
+  flex-wrap: wrap; font-size: 13px;
+}
+#account input { padding: 7px 10px; font-size: 14px; border-radius: 999px; }
+.panel, .card, .hand-card, .log, .pack, .flip-back {
+  background: linear-gradient(160deg, var(--glass-strong), var(--glass));
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid var(--glass-edge);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18),
+              0 10px 30px rgba(0,0,0,.25);
+  border-radius: var(--m3-shape-xl);
+}
+.card { border-radius: var(--m3-shape-l); }
+.panel.hint { border-color: var(--gold); }
+button.btn, .btn {
+  background: linear-gradient(180deg, #a5e0ff, var(--m3-primary));
+  color: var(--m3-on-primary);
+  border-radius: 999px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.65),
+              0 4px 14px rgba(55,182,255,.35);
+  transition: transform .18s cubic-bezier(.2,1.6,.4,1), filter .18s;
+}
+button.btn:hover { filter: brightness(1.06); }
+button.btn:active { transform: scale(.96); }
+button.btn.secondary {
+  background: var(--m3-secondary-container);
+  color: var(--ink);
+  border: 1px solid var(--glass-edge);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.16);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(160%);
+}
+nav#tabs button {
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+  border-radius: 999px;
+  -webkit-backdrop-filter: blur(16px) saturate(170%);
+  backdrop-filter: blur(16px) saturate(170%);
+  transition: transform .18s cubic-bezier(.2,1.6,.4,1);
+}
+nav#tabs button.active {
+  background: linear-gradient(180deg, #a5e0ff, var(--m3-primary));
+  color: var(--m3-on-primary);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.65),
+              0 4px 14px rgba(55,182,255,.35);
+}
+.wallet {
+  background: rgba(0,0,0,.45);
+  -webkit-backdrop-filter: blur(16px) saturate(170%);
+  backdrop-filter: blur(16px) saturate(170%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.25);
+}
+input, select {
+  background: rgba(4, 26, 45, .6);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--m3-shape-m);
+}
+.badge.form-hot { background: #7a2d12; color: #ffd9c2; }
+.badge.form-warm { background: #6e5214; color: #ffe9b8; }
+.badge.form-cold { background: #14406e; color: #c2e4ff; }
+.badge.form-steady { background: var(--panel2); }
+h2 { letter-spacing: -.01em; }
+@media (prefers-reduced-transparency: reduce) {
+  header, nav#tabs, .panel, .card {
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+    background: var(--panel);
+  }
+}
