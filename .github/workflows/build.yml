@@ -62,11 +62,11 @@ jobs:
             CODE_SIGNING_ALLOWED=NO build
           mkdir -p /tmp/Payload
           cp -R /tmp/DerivedData/Build/Products/Release-iphoneos/PuckClash.app /tmp/Payload/
-          cd /tmp && zip -qr PuckClash-1.2.0.ipa Payload
+          cd /tmp && zip -qr PuckClash-1.2.4.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: PuckClash-IPA
-          path: /tmp/PuckClash-1.2.0.ipa
+          path: /tmp/PuckClash-1.2.4.ipa
 
   pages:
     name: Deploy web game to GitHub Pages
@@ -105,8 +105,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la dist
-          mv dist/app-release.apk dist/PuckClash-1.2.0.apk
-          gh release create v1.2.0 dist/PuckClash-1.2.0.apk \
+          mv dist/app-release.apk dist/PuckClash-1.2.4.apk
+          gh release create v1.2.4 dist/PuckClash-1.2.4.apk \
             --repo c12n/puck-clash \
-            --title "Puck Clash 1.2.0" \
-            --notes "3 on 3 matches with 2 forwards, 1 defenseman and 1 goalie on the ice, the actual NHL salary cap controlled by the API sync with real contract cap hits, dark and light mode, accounts, online multiplayer, practice, auto play and real-game form RNG. Backend self-hosted on the homelab. Play at https://puckclash.c12napps.com"
+            --title "Puck Clash 1.2.4" \
+            --notes "Encrypted accounts, leaderboard, email and recovery-code password reset, Play as guest, Sign in with Google hosted on the homelab, 3 on 3 matches, actual NHL salary cap, dark and light mode. Play at https://puckclash.c12napps.com"
