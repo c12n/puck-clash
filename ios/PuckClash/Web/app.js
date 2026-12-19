@@ -292,7 +292,7 @@
     migrateDeck();
     if (!snap) return;
     renderPlay(); renderPacks(); renderCollection();
-    renderDeck(); renderFantasy(); renderLive(); renderHelp();
+    renderDeck(); renderFantasy(); renderLeaderboard(); renderLive(); renderHelp();
     persist();
   }
 
@@ -1239,6 +1239,57 @@
       hot.map(c => "<div><strong>" + esc(c.name) + "</strong> " + esc(c.team) +
         " " + formBadge(c) + "</div>").join("") + "</div>";
   }
+
+  /* ---------- Leaderboard ---------- */
+  let leaderboardRows = null;
+  async function renderLeaderboard() {
+    const el = $("#tab-leaderboard");
+    if (!el) return;
+    if (!leaderboardRows) {
+      el.innerHTML = '<div class="panel"><h2>Leaderboard</h2>' +
+        '<p class="muted">Loading rankings...</p></div>';
+      try {
+        const resp = await fetch(apiBase + "/api/leaderboard");
+        const data = await resp.json();
+        leaderboardRows = data.players || [];
+      } catch (e) {
+        el.innerHTML = '<div class="panel"><h2>Leaderboard</h2>' +
+          "<p>Could not load the leaderboard. Check your connection and " +
+          'try again.</p><button class="btn" id="lb-retry">Retry</button></div>';
+        const retry = $("#lb-retry");
+        if (retry) retry.onclick = () => { leaderboardRows = null; renderLeaderboard(); };
+        return;
+      }
+    }
+    const me = auth && auth.username;
+    const rows = leaderboardRows;
+    el.innerHTML =
+      '<div class="panel"><h2>Leaderboard</h2>' +
+      "<p>Account players ranked by points: 25 per win, minus 5 per " +
+      "loss, plus fantasy points, plus 1 per unique card owned. " +
+      "Create an account and win matches to climb.</p>" +
+      '<button class="btn secondary" id="lb-refresh">Refresh</button>' +
+      (rows.length
+        ? "<table><tr><th>Rank</th><th>Player</th><th>Points</th>" +
+          "<th>Record</th><th>Win %</th><th>Fantasy</th><th>Cards</th>" +
+          "<th>Pucks</th></tr>" +
+          rows.map(r => "<tr" + (r.username === me ? ' class="lb-me"' : "") +
+            "><td>" + (r.rank === 1 ? "🥇" : r.rank === 2 ? "🥈" :
+              r.rank === 3 ? "🥉" : r.rank) + "</td><td>" +
+            (r.username === me ? "<strong>" + esc(r.username) + " (you)</strong>"
+                               : esc(r.username)) +
+            "</td><td><strong>" + r.points + "</strong></td><td>" +
+            r.wins + "W - " + r.losses + "L</td><td>" + r.winRate +
+            "%</td><td>" + r.fantasyPoints + "</td><td>" + r.uniqueCards +
+            "</td><td>" + r.pucks + "</td></tr>").join("") + "</table>"
+        : "<p>No account players yet. Be the first on the board.</p>") +
+      "</div>";
+    const refresh = $("#lb-refresh");
+    if (refresh) refresh.onclick = () => {
+      leaderboardRows = null; renderLeaderboard();
+    };
+  }
+
   function renderLive() {
     const el = $("#tab-live");
     const hurt = snap.cards.filter(c => c.status.state !== "healthy")

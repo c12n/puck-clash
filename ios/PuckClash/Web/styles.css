@@ -298,3 +298,4 @@ h2 { letter-spacing: -.01em; }
 }
 .ice-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
 .slot-label { font-weight: 700; color: var(--muted); margin: 4px 0; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
+tr.lb-me { background: rgba(55,182,255,.16); }

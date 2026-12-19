@@ -54,7 +54,7 @@ ACCOUNTS_LEGACY_PLAINTEXT = DATA_DIR / "accounts.json"
 ACCOUNTS_KEY_FILE = DATA_DIR / "accounts.key"
 SYNC_MINUTES = int(os.environ.get("PUCKCLASH_SYNC_MINUTES", "30"))
 PORT = int(os.environ.get("PUCKCLASH_PORT", "8920"))
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 NHL = "https://api-web.nhle.com/v1"
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl"
@@ -965,6 +965,41 @@ def account_for_token(token):
     return None, None, None
 
 
+def leaderboard():
+    """Rank account players by results. Username and game stats
+    only; nothing else from the encrypted accounts file is exposed.
+    Points: 25 per win, minus 5 per loss, plus fantasy points,
+    plus 1 per unique card owned."""
+    rows = []
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+    for account in data.values():
+        save = account.get("save") or {}
+        wins = int(save.get("wins") or 0)
+        losses = int(save.get("losses") or 0)
+        games = wins + losses
+        fantasy = save.get("fantasy") or {}
+        fantasy_points = float(fantasy.get("myPoints") or 0)
+        collection = save.get("collection") or {}
+        unique_cards = len([k for k, v in collection.items() if v])
+        points = round(wins * 25 - losses * 5 + fantasy_points +
+                       unique_cards, 1)
+        rows.append({
+            "username": account.get("username"),
+            "wins": wins, "losses": losses,
+            "winRate": round(100 * wins / games, 1) if games else 0,
+            "pucks": int(save.get("pucks") or 0),
+            "uniqueCards": unique_cards,
+            "fantasyPoints": round(fantasy_points, 1),
+            "points": points,
+        })
+    rows.sort(key=lambda r: (-r["points"], -r["wins"], -r["winRate"],
+                             r["username"] or ""))
+    for i, row in enumerate(rows):
+        row["rank"] = i + 1
+    return rows
+
+
 # --- Multiplayer rooms -------------------------------------------------
 # Human against human over the internet. The server is a relay: each
 # player uploads their deck, the host creates the battle, and after
@@ -1223,6 +1258,10 @@ class Handler(BaseHTTPRequestHandler):
                 "save": account.get("save"),
                 "saveVersion": account.get("saveVersion", 0)}),
                 "application/json")
+        if path == "/api/leaderboard":
+            return self._send(200, json.dumps({
+                "generatedAt": datetime.now(timezone.utc).isoformat(),
+                "players": leaderboard()}), "application/json")
         if path == "/api/games":
             snap = STORE.snapshot or {}
             return self._send(200, json.dumps({
