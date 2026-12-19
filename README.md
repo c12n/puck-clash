@@ -17,7 +17,7 @@
   🐛 <a href="https://github.com/c12n/puck-clash/issues">Report an issue</a>
 </p>
 
-**Version 1.2.0** | Every player on all 32 NHL teams, plus all 33 emergency backup goalies
+**Version 1.2.4** | Every player on all 32 NHL teams, plus all 33 emergency backup goalies
 
 Win matches to earn **Pucks**. Spend Pucks on random **3, 5 and 7 card packs** and see what you pulled. Build a deck under the salary cap, attach Multiplier cards, and play a fantasy hockey league scored from real NHL stats. Card stats, teams after trades, injury and sickness status all auto-update from live NHL data.
 
@@ -34,7 +34,7 @@ Win matches to earn **Pucks**. Spend Pucks on random **3, 5 and 7 card packs** a
 | **Play people and CPU players** | Rookie, Pro and All-Star CPU opponents, pass and play for two people on one device, and online rooms with a shareable code. |
 | **Practice and auto play** | Training matches explain every turn and can play the best move for you. Auto play lets the AI pick the best card and play your turns. |
 | **Real games and form** | Live scores, recent finals and each player's last five real games feed the RNG. Hot players crit and save more often; cold players do so less often. |
-| **Accounts** | Optional username and password accounts save your collection, Pucks, deck and fantasy league on the server, ready on every device. Guest play needs no account. |
+| **Accounts** | Optional accounts with username, email and password, Sign in with Google, or Play as guest. Saves follow you on every device, stored encrypted on the server. Leaderboard ranks account players. |
 | **Liquid Glass and Material 3 Expressive** | Glass surfaces with backdrop blur throughout, native Liquid Glass on iOS 26 and later, and a Material 3 Expressive theme with dynamic colour on Android. |
 | **Fantasy hockey league** | Draft 3 forwards, 2 defensemen and 1 goalie under a salary cap. Score from real NHL stats against 7 CPU managers. First trade each round is free, injured swaps are always free. |
 
@@ -46,13 +46,13 @@ Open [puckclash.c12napps.com](https://puckclash.c12napps.com) in any browser. No
 
 ### iOS (sideload IPA)
 
-1. Download `PuckClash-1.2.0.ipa` from [Releases](https://github.com/c12n/puck-clash/releases).
+1. Download `PuckClash-1.2.4.ipa` from [Releases](https://github.com/c12n/puck-clash/releases).
 2. Sideload it with Feather, AltStore, SideStore or your signing tool of choice.
 3. Requires iOS 17 or later. The game is bundled for offline play and fetches live NHL data when online.
 
 ### Android (APK)
 
-1. Download `PuckClash-1.2.0.apk` from [Releases](https://github.com/c12n/puck-clash/releases).
+1. Download `PuckClash-1.2.4.apk` from [Releases](https://github.com/c12n/puck-clash/releases).
 2. Install it, allowing installs from your browser or file manager if asked.
 3. Requires Android 8.0 or later.
 
@@ -104,7 +104,7 @@ The web game, iOS app and Android app all share one game core in `web/game.js`, 
 
 ## Privacy
 
-No tracking and no ads. Guest saves live in your browser or app storage on your device. If you create an account, the server stores your username, a salted password hash (never the password), and your saved game. Accounts are stored encrypted at rest on the server (AES-256-GCM), never as plaintext. There is no password recovery, so keep your password safe. Pucks are earned in the game only and cannot be bought with real money.
+No tracking and no ads. Guest saves live in your browser or app storage on your device. If you create an account, the server stores your username, a salted password hash (never the password), and your saved game. Accounts are stored encrypted at rest on the server (AES-256-GCM), never as plaintext. Forgot your password? Recover with your username, email and the recovery code shown at sign-up. Pucks are earned in the game only and cannot be bought with real money.
 
 ## FAQ
 
