@@ -23,6 +23,7 @@ Copyright (c) 2026 c12n Apps. MIT licensed. Not affiliated with the
 NHL, any NHL team, Nintendo, Creatures Inc. or GAME FREAK.
 """
 import argparse
+import base64
 import json
 import math
 import os
@@ -48,10 +49,12 @@ WEB_DIR = ROOT / "web"
 DATA_DIR = Path(os.environ.get("PUCKCLASH_DATA", ROOT / "data"))
 SNAPSHOT = DATA_DIR / "cards.json"
 HISTORY = DATA_DIR / "history.json"
-ACCOUNTS = DATA_DIR / "accounts.json"
+ACCOUNTS = DATA_DIR / "accounts.enc"
+ACCOUNTS_LEGACY_PLAINTEXT = DATA_DIR / "accounts.json"
+ACCOUNTS_KEY_FILE = DATA_DIR / "accounts.key"
 SYNC_MINUTES = int(os.environ.get("PUCKCLASH_SYNC_MINUTES", "30"))
 PORT = int(os.environ.get("PUCKCLASH_PORT", "8920"))
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 NHL = "https://api-web.nhle.com/v1"
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl"
@@ -747,28 +750,143 @@ def sync_loop():
 # --- Accounts ----------------------------------------------------------
 # Username and password accounts with server-side saves, so a player's
 # collection, Pucks, deck and fantasy league follow them across
-# devices. Passwords are stored as PBKDF2-HMAC-SHA256 hashes with a
-# per-account salt. Session tokens are stored only as hashes.
+# devices. The accounts file is encrypted at rest (accounts.enc,
+# AES-256-GCM on the homelab); no plaintext account data is written
+# to disk. Inside it, passwords are PBKDF2-HMAC-SHA256 hashes with a
+# per-account salt and session tokens are stored only as hashes.
 # Guest play needs no account.
 ACCOUNTS_LOCK = threading.Lock()
 SESSION_TTL_SECONDS = 90 * 24 * 60 * 60
 LOGIN_ATTEMPTS = {}
 
 
+def _accounts_key():
+    """32-byte key for encrypting the accounts file at rest.
+
+    PUCKCLASH_ACCOUNTS_KEY (base64) wins. Otherwise a key file next
+    to the encrypted accounts file, created with mode 0600. The key
+    is never stored inside the encrypted file.
+    """
+    env_key = os.environ.get("PUCKCLASH_ACCOUNTS_KEY")
+    if env_key:
+        key = base64.b64decode(env_key)
+        if len(key) != 32:
+            raise ValueError("PUCKCLASH_ACCOUNTS_KEY must be 32 bytes")
+        return key
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if ACCOUNTS_KEY_FILE.exists():
+        return bytes.fromhex(ACCOUNTS_KEY_FILE.read_text().strip())
+    key = secrets.token_bytes(32)
+    fd = os.open(str(ACCOUNTS_KEY_FILE),
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(key.hex())
+    return key
+
+
+def _encrypt_accounts(plaintext):
+    """Authenticated encryption of the whole accounts document.
+
+    AES-256-GCM when the cryptography package is available (the
+    homelab), otherwise an encrypt-then-MAC construction from
+    HMAC-SHA256 so the server stays stdlib-only elsewhere. Either
+    way the file on disk contains no plaintext account data.
+    """
+    key = _accounts_key()
+    nonce = secrets.token_bytes(16)
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        ciphertext = AESGCM(key).encrypt(nonce[:12], plaintext,
+                                         b"puckclash-accounts-v1")
+        envelope = {"v": 1, "alg": "AES-256-GCM",
+                    "nonce": base64.b64encode(nonce[:12]).decode(),
+                    "ciphertext": base64.b64encode(ciphertext).decode()}
+    except ImportError:
+        enc_key = hmac.new(key, b"puckclash-enc", hashlib.sha256).digest()
+        mac_key = hmac.new(key, b"puckclash-mac", hashlib.sha256).digest()
+        stream = b""
+        counter = 0
+        while len(stream) < len(plaintext):
+            stream += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"),
+                               hashlib.sha256).digest()
+            counter += 1
+        ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream))
+        tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+        envelope = {"v": 1, "alg": "HMAC-SHA256-CTR-ETM",
+                    "nonce": base64.b64encode(nonce).decode(),
+                    "ciphertext": base64.b64encode(ciphertext).decode(),
+                    "tag": base64.b64encode(tag).decode()}
+    return json.dumps(envelope).encode("utf-8")
+
+
+def _decrypt_accounts(raw):
+    envelope = json.loads(raw.decode("utf-8"))
+    key = _accounts_key()
+    nonce = base64.b64decode(envelope["nonce"])
+    ciphertext = base64.b64decode(envelope["ciphertext"])
+    if envelope["alg"] == "AES-256-GCM":
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return AESGCM(key).decrypt(nonce, ciphertext,
+                                   b"puckclash-accounts-v1")
+    if envelope["alg"] == "HMAC-SHA256-CTR-ETM":
+        mac_key = hmac.new(key, b"puckclash-mac", hashlib.sha256).digest()
+        expected = hmac.new(mac_key, nonce + ciphertext,
+                            hashlib.sha256).digest()
+        if not hmac.compare_digest(expected,
+                                   base64.b64decode(envelope["tag"])):
+            raise ValueError("accounts file failed authentication")
+        enc_key = hmac.new(key, b"puckclash-enc", hashlib.sha256).digest()
+        stream = b""
+        counter = 0
+        while len(stream) < len(ciphertext):
+            stream += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"),
+                               hashlib.sha256).digest()
+            counter += 1
+        return bytes(a ^ b for a, b in zip(ciphertext, stream))
+    raise ValueError("unknown accounts encryption: %s" % envelope["alg"])
+
+
+def _shred(path):
+    """Overwrite then remove a plaintext file."""
+    try:
+        size = path.stat().st_size
+        with open(path, "r+b") as handle:
+            handle.write(secrets.token_bytes(size))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        pass
+    try:
+        path.unlink()
+    except Exception:
+        pass
+
+
 def _load_accounts():
     if ACCOUNTS.exists():
-        try:
-            return json.loads(ACCOUNTS.read_text())
-        except Exception:
-            return {}
+        # Encrypted at rest. A decrypt failure fails closed: never
+        # fall back to plaintext.
+        return json.loads(_decrypt_accounts(ACCOUNTS.read_bytes()))
+    if ACCOUNTS_LEGACY_PLAINTEXT.exists():
+        # One-time migration: encrypt, then shred the plaintext.
+        data = json.loads(ACCOUNTS_LEGACY_PLAINTEXT.read_text())
+        _save_accounts(data)
+        _shred(ACCOUNTS_LEGACY_PLAINTEXT)
+        return data
     return {}
 
 
 def _save_accounts(data):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = ACCOUNTS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data))
+    tmp.write_bytes(_encrypt_accounts(json.dumps(data).encode("utf-8")))
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
     tmp.replace(ACCOUNTS)
+    if ACCOUNTS_LEGACY_PLAINTEXT.exists():
+        _shred(ACCOUNTS_LEGACY_PLAINTEXT)
 
 
 def _hash_password(password, salt_hex):

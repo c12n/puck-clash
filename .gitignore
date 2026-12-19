@@ -8,3 +8,8 @@ __pycache__/
 .gradle/
 build/
 DerivedData/
+
+# Encrypted accounts and key: never commit
+data/accounts.enc
+data/accounts.key
+data/accounts.json

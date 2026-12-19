@@ -104,7 +104,7 @@ The web game, iOS app and Android app all share one game core in `web/game.js`, 
 
 ## Privacy
 
-No tracking and no ads. Guest saves live in your browser or app storage on your device. If you create an account, the server stores your username, a salted password hash (never the password), and your saved game. There is no password recovery, so keep your password safe. Pucks are earned in the game only and cannot be bought with real money.
+No tracking and no ads. Guest saves live in your browser or app storage on your device. If you create an account, the server stores your username, a salted password hash (never the password), and your saved game. Accounts are stored encrypted at rest on the server (AES-256-GCM), never as plaintext. There is no password recovery, so keep your password safe. Pucks are earned in the game only and cannot be bought with real money.
 
 ## FAQ
 

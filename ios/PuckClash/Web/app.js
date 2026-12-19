@@ -1403,7 +1403,8 @@
       "<p>Guest play saves on this device only. Create an account with a " +
       "username and password and your Pucks, collection, deck and fantasy " +
       "league save to the server, ready on every device where you sign " +
-      "in. There is no password recovery, so keep your password safe.</p>" +
+      "in. Accounts are stored encrypted on the server, never as " +
+      "plaintext. There is no password recovery, so keep your password safe.</p>" +
       "</div>";
   }
 
