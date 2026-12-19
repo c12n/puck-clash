@@ -1,0 +1,89 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  test:
+    name: Game logic and balance tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node tests/test_game.mjs 300
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Generate icon PNGs
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 tools/make_icons.py
+      - name: Build release APK
+        working-directory: android
+        run: gradle :app:assembleRelease --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PuckClash-APK
+          path: android/app/build/outputs/apk/release/*.apk
+
+  ios:
+    name: iOS IPA (fallback)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate icon PNGs
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow
+          python3 tools/make_icons.py
+      - name: Build unsigned IPA
+        run: |
+          xcodebuild -project ios/PuckClash.xcodeproj -scheme PuckClash \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath /tmp/DerivedData \
+            CODE_SIGNING_ALLOWED=NO build
+          mkdir -p /tmp/Payload
+          cp -R /tmp/DerivedData/Build/Products/Release-iphoneos/PuckClash.app /tmp/Payload/
+          cd /tmp && zip -qr PuckClash-1.1.0.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PuckClash-IPA
+          path: /tmp/PuckClash-1.1.0.ipa
+
+  pages:
+    name: Deploy web game to GitHub Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate icon PNGs and custom domain file
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 tools/make_icons.py
+          echo "puckclash.c12napps.com" > web/CNAME
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+      - id: deployment
+        uses: actions/deploy-pages@v4
