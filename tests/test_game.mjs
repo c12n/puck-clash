@@ -98,7 +98,7 @@ check("injury and sickness status present",
 {
   const rng = G.makeRng(new G.SeededRNG(1));
   for (const tier of ["rookie", "pro", "allstar"]) {
-    const deck = G.buildAutoDeck(cards, rng, G.AI_TIERS[tier].salary);
+    const deck = G.buildAutoDeck(cards, rng, G.AI_TIERS[tier].salary, snap.salaryCap.ceiling, G.AI_TIERS[tier].maxRating);
     const v = G.validateDeck(deck.playerIds, deck.specialIds, byId);
     check(tier + " AI deck is legal", v.ok, v.errors.join("; ") + " salary " + v.salary);
   }
@@ -109,8 +109,8 @@ check("injury and sickness status present",
 
 /* --- Battle simulation (balance) --- */
 function simMatch(rng, salaryA, salaryB, tierA, tierB) {
-  const deckA = G.buildAutoDeck(cards, rng, salaryA);
-  const deckB = G.buildAutoDeck(cards, rng, salaryB);
+  const deckA = G.buildAutoDeck(cards, rng, salaryA, snap.salaryCap.ceiling, G.AI_TIERS[tierA].maxRating);
+  const deckB = G.buildAutoDeck(cards, rng, salaryB, snap.salaryCap.ceiling, G.AI_TIERS[tierB].maxRating);
   const state = G.newBattle(deckA, deckB, byId, rng);
   let guard = 0;
   while (state.winner === null && guard++ < 400) {
@@ -160,7 +160,7 @@ function simMatch(rng, salaryA, salaryB, tierA, tierB) {
   console.log("  " + star.name + " fantasy sim average: " + (sum / N).toFixed(1) +
     " pts per 3-game round");
   check("star fantasy average is sane", sum / N > 5 && sum / N < 60);
-  const cheap = cards.filter(c => c.value < 120);
+  const cheap = cards.filter(c => G.capHitOf(c) < 5000000);
   const f = cheap.filter(c => ["C","L","R"].includes(c.position)).slice(0, 3);
   const d = cheap.filter(c => c.position === "D").slice(0, 2);
   const g = cheap.filter(c => c.position === "G" && !c.isEbug).slice(0, 1);
@@ -186,12 +186,38 @@ function simMatch(rng, salaryA, salaryB, tierA, tierB) {
   check("player form from real games in snapshot",
     cards.some(c => c.form && c.form.games > 0));
   const rng = G.makeRng(new G.SeededRNG(42));
-  const deckA = G.buildAutoDeck(cards, rng, 2050);
-  const deckB = G.buildAutoDeck(cards, rng, 2050);
+  const deckA = G.buildAutoDeck(cards, rng, 82000000);
+  const deckB = G.buildAutoDeck(cards, rng, 82000000);
   const state = G.newBattle(deckA, deckB, byId, rng);
   const hint = G.bestMove(state, 0);
   check("best move hint explains itself",
     hint && typeof hint.text === "string" && hint.text.length > 10);
+}
+
+// --- v1.2.0: 3 on 3 and actual salary cap ---
+{
+  check("actual NHL salary cap in snapshot",
+    snap.salaryCap && snap.salaryCap.ceiling === 104000000,
+    JSON.stringify(snap.salaryCap));
+  check("actual contract cap hits on cards",
+    cards.filter(c => c.capHit && !c.capHitEstimated).length > 700);
+  const mcdavid = cards.find(c => c.name === "Connor McDavid");
+  check("McDavid actual cap hit is $12.5M",
+    mcdavid && mcdavid.capHit === 12500000 && !mcdavid.capHitEstimated);
+  const rng = G.makeRng(new G.SeededRNG(7));
+  const deck = G.buildAutoDeck(cards, rng, 82000000, snap.salaryCap.ceiling);
+  const v = G.validateDeck(deck.playerIds, deck.specialIds, byId, snap.salaryCap.ceiling);
+  check("3 on 3 deck composition 9F 5D 2G under actual cap",
+    v.ok && v.counts.F === 9 && v.counts.D === 5 && v.counts.G === 2,
+    v.errors.join("; ") + " " + JSON.stringify(v.counts) + " " + G.money(v.salary));
+  const state = G.newBattle(deck, deck, byId, rng);
+  for (const side of state.sides) {
+    check("ice is 2 forwards, 1 defenseman, 1 goalie",
+      G.positionGroup(side.ice.F0.card) === "F" &&
+      G.positionGroup(side.ice.F1.card) === "F" &&
+      G.positionGroup(side.ice.D.card) === "D" &&
+      G.positionGroup(side.ice.G.card) === "G");
+  }
 }
 
 console.log(failures ? "\n" + failures + " FAILURES" : "\nALL TESTS PASSED");

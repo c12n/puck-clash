@@ -264,3 +264,37 @@ h2 { letter-spacing: -.01em; }
     background: var(--panel);
   }
 }
+
+/* Light mode. Dark is the default rink look; the toggle in the
+   header switches data-theme on the root element and the choice
+   is saved on the device. */
+:root[data-theme="light"] {
+  --bg: #eaf3fb; --panel: #ffffff; --panel2: #d9eaf7; --ink: #0b2438;
+  --muted: #47637c; --accent: #0077c8; --red: #d62839; --gold: #9a6b00;
+  --good: #0a7a45; --bad: #c62828; --line: #b9d2e6;
+}
+:root[data-theme="light"] body {
+  background:
+    radial-gradient(1100px 520px at 85% -10%, rgba(0,119,200,.14), transparent 60%),
+    radial-gradient(900px 480px at -10% 110%, rgba(214,40,57,.08), transparent 60%),
+    var(--bg);
+}
+:root[data-theme="light"] header,
+:root[data-theme="light"] nav#tabs,
+:root[data-theme="light"] .panel,
+:root[data-theme="light"] .card {
+  background: rgba(255,255,255,.72);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 10px 28px rgba(11,36,56,.14);
+}
+:root[data-theme="light"] input,
+:root[data-theme="light"] select { background: #ffffff; color: var(--ink); }
+:root[data-theme="light"] .wallet { background: #fff8e6; }
+:root[data-theme="light"] button.btn { color: #ffffff; }
+:root[data-theme="light"] nav#tabs button.active { color: #ffffff; }
+#theme-toggle {
+  background: var(--panel2); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 999px; padding: 8px 13px; font-size: 15px; cursor: pointer;
+  white-space: nowrap;
+}
+.ice-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.slot-label { font-weight: 700; color: var(--muted); margin: 4px 0; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }

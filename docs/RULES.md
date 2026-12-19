@@ -98,3 +98,25 @@ Difficulty comes from deck quality and AI decisions only.
   the server, so it follows the player across devices.
 - Guest play needs no account and saves on the device only.
 - There is no password recovery.
+
+## 3 on 3 and the actual salary cap (1.2.0)
+
+Matches are 3 on 3. Each side ices 2 forwards, 1 defenseman and
+1 goalie, with reserves on the Bench. A deck is 9 forwards,
+5 defensemen and 2 goalies. Knocked Out players are replaced from
+the Bench by position group; with no replacement, that spot stays
+empty. The lone defenseman blocks 10 damage from shots aimed at
+the forwards. Line changes swap an on-ice player with a Bench
+player from the same position group.
+
+The salary cap is the actual NHL ceiling for the season, controlled
+by the server API sync: $104.0M for 2026-27, with a $76.9M floor.
+Card cap hits are the players' real contract cap hits in dollars
+from the open nhl-contracts dataset (CC0), keyed by NHL player ID
+and refreshed every sync. Players with no contract on file get an
+estimated cap hit, labelled estimated in the game. The Live NHL tab
+shows every team's cap hit total (top 23 contracts) and cap space
+against the ceiling. Fantasy uses a $52.0M cap, half the ceiling.
+
+Dark mode and light mode toggle from the header. The choice is
+saved on the device.

@@ -27,7 +27,9 @@ import json
 import math
 import os
 import re
+import csv
 import hashlib
+import io
 import hmac
 import re
 import secrets
@@ -49,7 +51,7 @@ HISTORY = DATA_DIR / "history.json"
 ACCOUNTS = DATA_DIR / "accounts.json"
 SYNC_MINUTES = int(os.environ.get("PUCKCLASH_SYNC_MINUTES", "30"))
 PORT = int(os.environ.get("PUCKCLASH_PORT", "8920"))
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 NHL = "https://api-web.nhle.com/v1"
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl"
@@ -82,6 +84,47 @@ ESPN_TO_NHL = {"LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL",
                "WAS": "WSH", "MON": "MTL", "NAS": "NSH", "CLB": "CBJ",
                "PHX": "UTA", "ARI": "UTA", "WIN": "WPG", "CAL": "CGY",
                "EDM": "EDM", "VAN": "VAN", "OTT": "OTT", "TOR": "TOR"}
+
+
+# Actual NHL salary cap. The ceiling and floor are the league's
+# announced team payroll range for the season; each player's cap hit
+# comes from the open nhl-contracts dataset (CC0), keyed by NHL
+# player ID, refreshed on every sync.
+CONTRACTS_CSV = ("https://github.com/ehlersio/nhl-contracts/releases/"
+                 "download/contracts/contracts.csv")
+SALARY_CAP_BY_SEASON = {
+    "2025-26": {"ceiling": 95_500_000, "floor": 70_600_000},
+    "2026-27": {"ceiling": 104_000_000, "floor": 76_900_000},
+    "2027-28": {"ceiling": 113_500_000, "floor": 83_900_000},
+}
+LEAGUE_MINIMUM = 850_000
+
+
+def season_label(season_id):
+    text = str(season_id or "20262027")
+    return "%s-%s" % (text[:4], text[6:8])
+
+
+def fetch_cap_hits(season):
+    """Actual current-season cap hit per NHL player ID."""
+    req = urllib.request.Request(CONTRACTS_CSV, headers={
+        "User-Agent": "PuckClash/%s (c12n Apps)" % VERSION})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        text = resp.read().decode("utf-8")
+    hits = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        if not (row["start_season"] <= season <= row["end_season"]):
+            continue
+        amount = row["cap_hit_usd"] or row["aav_usd"]
+        if amount:
+            hits[row["player_id"]] = int(float(amount))
+    return hits
+
+
+def estimated_cap_hit(rating):
+    """Fallback when no contract is on file: league minimum for
+    depth players, scaling up for stars. Always labelled estimated."""
+    return int(LEAGUE_MINIMUM + max(0, rating - 62) ** 2 * 18_000)
 
 
 def fetch_json(url, timeout=25):
@@ -550,6 +593,13 @@ def sync():
         forms = fetch_forms(players)
     except Exception as exc:
         errors.append("form: %s" % exc)
+    season = season_label(
+        standings.get("standings", [{}])[0].get("seasonId"))
+    cap_hits = {}
+    try:
+        cap_hits = fetch_cap_hits(season)
+    except Exception as exc:
+        errors.append("cap hits: %s" % exc)
 
     cards = []
     for p in players.values():
@@ -558,6 +608,9 @@ def sync():
         card["form"] = forms.get(p["id"], {"label": "Steady", "games": 0,
                                            "modifier": 0.0,
                                            "summary": "No recent games"})
+        actual = cap_hits.get(str(p["id"]))
+        card["capHit"] = actual or estimated_cap_hit(card["rating"])
+        card["capHitEstimated"] = actual is None
         cards.append(card)
 
     for abbrev, name in EBUGS:
@@ -571,8 +624,21 @@ def sync():
         }, teams[abbrev])
         ebug["form"] = {"label": "Steady", "games": 0, "modifier": 0.0,
                         "summary": "Emergency backup: no recent games"}
+        ebug["capHit"] = LEAGUE_MINIMUM
+        ebug["capHitEstimated"] = True
         cards.append(ebug)
 
+    cap_range = SALARY_CAP_BY_SEASON.get(
+        season, SALARY_CAP_BY_SEASON["2026-27"])
+    for team in teams.values():
+        roster = [c for c in cards
+                  if c["team"] == team["abbrev"] and c["onRoster"]
+                  and not c["isEbug"]]
+        # A real NHL roster carries at most 23 players against the cap.
+        roster.sort(key=lambda c: -c["capHit"])
+        team["capHitTotal"] = sum(c["capHit"] for c in roster[:23])
+        team["capSpace"] = cap_range["ceiling"] - team["capHitTotal"]
+        team["capCeiling"] = cap_range["ceiling"]
     cards.sort(key=lambda c: (-c["rating"], c["name"]))
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
@@ -584,6 +650,16 @@ def sync():
         "cards": cards,
         "transactions": transactions,
         "games": games,
+        "salaryCap": {
+            "season": season,
+            "ceiling": cap_range["ceiling"],
+            "floor": cap_range["floor"],
+            "leagueMinimum": LEAGUE_MINIMUM,
+            "source": "NHL and NHLPA payroll range; player cap hits "
+                      "from the open nhl-contracts dataset (CC0)",
+            "actualCapHits": sum(1 for c in cards
+                                 if not c["capHitEstimated"]),
+        },
         "counts": {
             "teams": len(teams),
             "cards": len(cards),

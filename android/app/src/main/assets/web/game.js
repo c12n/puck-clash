@@ -114,12 +114,13 @@
     maxCopiesPlayer: 1,    // one copy of each unique player
     maxCopiesPlay: 2,
     maxGoalies: 2,
-    benchMax: 5,
-    openingHand: 7,
+    benchMax: 6,
+    openingHand: 9,
     goalsToWin: 4,         // Goals (knockouts) needed to win
     maxRounds: 24,         // match clock, then Goals, then damage
-    deckSalaryCap: 2600,   // Pucks, player cards only
-    fantasyCap: 1500,
+    deckSalaryCap: 104000000, // actual NHL ceiling, dollars
+    deckForwards: 9, deckDefense: 5, deckGoalies: 2, // 3 on 3 deck
+    fantasyCap: 52000000, // half the actual NHL ceiling
     packPrices: { 3: 60, 5: 100, 7: 140 },
     rewards: { rookie: 70, pro: 110, allstar: 160, loss: 25, daily: 50 },
     fantasyTradeCost: 35,
@@ -161,10 +162,10 @@
   const PLAYS = [
     { id: "play-power-play", kind: "play", name: "Power Play", rarity: "Play",
       effect: "attach2",
-      text: "Attach up to 2 Shift Energy from your hand to your Active player." },
+      text: "Attach up to 2 Shift Energy from your hand to your best skater on the ice." },
     { id: "play-line-change", kind: "play", name: "Line Change", rarity: "Play",
       effect: "switchFree",
-      text: "Switch your Active player with a Benched player for free." },
+      text: "Switch a hurt on-ice player with a Bench player from the same position for free." },
     { id: "play-trainers-room", kind: "play", name: "Trainer's Room", rarity: "Play",
       effect: "heal40",
       text: "Heal 40 damage from one of your players and clear Shaken." },
@@ -176,7 +177,7 @@
       text: "Search your deck for a Player card, reveal it, and put it into your hand. Shuffle your deck." },
     { id: "play-icing", kind: "play", name: "Icing", rarity: "Play",
       effect: "gust",
-      text: "Switch the opponent's Active player with one of their Benched players." },
+      text: "Switch an opposing forward on the ice with one of their Bench forwards." },
   ];
 
   const SPECIAL_CARDS = MULTIPLIERS.concat(PLAYS);
@@ -244,11 +245,25 @@
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
 
   /* ---------------- Deck building ---------------- */
+  function positionGroup(card) {
+    if (card.position === "G") return "G";
+    if (card.position === "D") return "D";
+    return "F";
+  }
+  function capHitOf(card) {
+    // Actual contract cap hit in dollars from the server sync.
+    // Older snapshots fall back to a rating-based estimate.
+    return card.capHit || Math.round((card.value || 25) * 40000);
+  }
   function deckSalary(playerCards) {
-    return playerCards.reduce((sum, c) => sum + c.value, 0);
+    return playerCards.reduce((sum, c) => sum + capHitOf(c), 0);
+  }
+  function money(amount) {
+    return "$" + (amount / 1000000).toFixed(1) + "M";
   }
 
-  function validateDeck(playerIds, specialIds, cardById) {
+  function validateDeck(playerIds, specialIds, cardById, capCeiling) {
+    const cap = capCeiling || BALANCE.deckSalaryCap;
     const errors = [];
     const players = playerIds.map(id => cardById[id]).filter(Boolean);
     if (players.length !== playerIds.length) errors.push("Unknown player card in deck.");
@@ -256,65 +271,64 @@
       errors.push("Deck needs exactly " + BALANCE.deckPlayers + " player cards.");
     if (new Set(playerIds).size !== playerIds.length)
       errors.push("Only one copy of each unique player.");
-    const goalies = players.filter(c => c.position === "G").length;
-    if (goalies > BALANCE.maxGoalies)
-      errors.push("At most " + BALANCE.maxGoalies + " goalies per deck.");
-    if (goalies === 0) errors.push("Deck needs at least 1 goalie.");
+    const counts = { F: 0, D: 0, G: 0 };
+    for (const c of players) counts[positionGroup(c)]++;
+    if (counts.F !== BALANCE.deckForwards || counts.D !== BALANCE.deckDefense ||
+        counts.G !== BALANCE.deckGoalies)
+      errors.push("3 on 3 deck needs " + BALANCE.deckForwards + " forwards, " +
+        BALANCE.deckDefense + " defensemen and " + BALANCE.deckGoalies +
+        " goalies (you have " + counts.F + "F, " + counts.D + "D, " +
+        counts.G + "G).");
     const salary = deckSalary(players);
-    if (salary > BALANCE.deckSalaryCap)
-      errors.push("Salary " + salary + " is over the " + BALANCE.deckSalaryCap + " Puck cap.");
+    if (salary > cap)
+      errors.push("Cap hit " + money(salary) + " is over the actual NHL salary cap of " +
+        money(cap) + ".");
     if (specialIds.length > BALANCE.deckPlays)
       errors.push("At most " + BALANCE.deckPlays + " Play and Multiplier cards.");
-    const counts = {};
+    const specialCounts = {};
     for (const id of specialIds) {
-      counts[id] = (counts[id] || 0) + 1;
-      if (counts[id] > BALANCE.maxCopiesPlay)
+      specialCounts[id] = (specialCounts[id] || 0) + 1;
+      if (specialCounts[id] > BALANCE.maxCopiesPlay)
         errors.push("At most " + BALANCE.maxCopiesPlay + " copies of each Play or Multiplier.");
       if (!isSpecial(id)) errors.push("Unknown special card: " + id);
     }
-    return { ok: errors.length === 0, errors: errors, salary: salary };
+    return { ok: errors.length === 0, errors: errors, salary: salary, counts: counts };
   }
 
-  /* Build a legal AI / starter deck near a target salary.
+  /* Build a legal AI / starter deck near a target cap hit.
+     3 on 3 composition: 9 forwards, 5 defensemen, 2 goalies.
      Difficulty is deck quality only: same cap, same rules. */
-  function buildAutoDeck(cards, rng, targetSalary) {
-    const pool = cards.filter(c => !c.isEbug);
-    const goalies = pool.filter(c => c.position === "G");
-    const skaters = pool.filter(c => c.position !== "G");
+  function buildAutoDeck(cards, rng, targetSalary, capCeiling, maxRating) {
+    const cap = capCeiling || BALANCE.deckSalaryCap;
+    const pool = cards.filter(c => !c.isEbug && c.rating <= (maxRating || 99));
+    const groups = {
+      F: pool.filter(c => positionGroup(c) === "F"),
+      D: pool.filter(c => positionGroup(c) === "D"),
+      G: pool.filter(c => positionGroup(c) === "G"),
+    };
+    const need = { F: BALANCE.deckForwards, D: BALANCE.deckDefense,
+                   G: BALANCE.deckGoalies };
     const picked = [];
     const used = new Set();
-    function add(card) {
-      if (!card || used.has(card.id)) return false;
-      picked.push(card); used.add(card.id); return true;
-    }
-    // Pick each slot near its fair share of the remaining budget, so a
-    // Rookie deck really is a Rookie deck and every deck fills 16 slots
-    // under the cap. Among near-budget candidates, prefer rating with
-    // a little randomness so AI decks vary between matches.
     function pickNear(candidates, ideal) {
       const near = candidates.filter(c => !used.has(c.id) &&
-        c.value <= ideal * 1.7 && c.value >= ideal * 0.35);
+        capHitOf(c) <= ideal * 1.7 && capHitOf(c) >= ideal * 0.3);
       const source = near.length ? near : candidates.filter(c => !used.has(c.id));
       if (!source.length) return null;
       const ranked = source.slice().sort((a, b) => b.rating - a.rating);
       return rng.pick(ranked.slice(0, Math.min(6, ranked.length)));
     }
-    add(pickNear(goalies, targetSalary * 0.14));
-    while (picked.length < BALANCE.deckPlayers) {
-      const slotsLeft = BALANCE.deckPlayers - picked.length;
-      const budgetLeft = targetSalary - deckSalary(picked);
-      const ideal = Math.max(20, budgetLeft / slotsLeft);
-      // Reserve enough for the cheapest possible remaining slots.
-      const reserve = (slotsLeft - 1) * 15;
-      const affordable = skaters.filter(c => !used.has(c.id) &&
-        deckSalary(picked) + c.value + reserve <= BALANCE.deckSalaryCap);
-      if (!add(pickNear(affordable, ideal))) break;
-    }
-    if (picked.length < BALANCE.deckPlayers) {
-      const cheap = skaters.slice().sort((a, b) => a.value - b.value);
-      for (const c of cheap) {
-        if (picked.length >= BALANCE.deckPlayers) break;
-        if (deckSalary(picked) + c.value <= BALANCE.deckSalaryCap) add(c);
+    for (const group of ["G", "D", "F"]) {
+      while (picked.filter(c => positionGroup(c) === group).length < need[group]) {
+        const slotsLeft = BALANCE.deckPlayers - picked.length;
+        const budgetLeft = Math.min(targetSalary, cap) - deckSalary(picked);
+        const ideal = Math.max(850000, budgetLeft / slotsLeft);
+        const reserve = (slotsLeft - 1) * 850000;
+        const affordable = groups[group].filter(c => !used.has(c.id) &&
+          deckSalary(picked) + capHitOf(c) + reserve <= cap);
+        const choice = pickNear(affordable.length ? affordable : groups[group], ideal);
+        if (!choice) break;
+        picked.push(choice); used.add(choice.id);
       }
     }
     const specials = [];
@@ -328,9 +342,13 @@
              salary: deckSalary(picked) };
   }
 
-  /* ---------------- Battle ----------------
-     State is plain data. applyAction returns a new log entry list.
-     The UI and the balance simulator both drive this same engine. */
+  /* ---------------- Battle: 3 on 3 ----------------
+     Each side ices 2 forwards, 1 defenseman and 1 goalie.
+     Slots are "F0", "F1", "D" and "G". Reserves wait on the Bench
+     and replace Knocked Out players by position group. */
+  const ICE_SLOTS = ["F0", "F1", "D", "G"];
+  function slotGroup(slot) { return slot === "G" ? "G" : slot === "D" ? "D" : "F"; }
+
   function newBattle(playerDeck, aiDeck, cardById, rng, opts) {
     opts = opts || {};
     function side(deck) {
@@ -338,11 +356,11 @@
       for (const id of deck.playerIds) pile.push({ kind: "player", id: id });
       for (const id of deck.specialIds) pile.push({ kind: "special", id: id });
       for (let i = 0; i < BALANCE.deckEnergy; i++) pile.push({ kind: "energy" });
-      // Pad or trim Plays so every deck is exactly deckSize.
       while (pile.length < BALANCE.deckSize) pile.push({ kind: "energy" });
       return {
         deck: rng.shuffle(pile.slice(0, BALANCE.deckSize)),
-        hand: [], active: null, bench: [], discard: [],
+        hand: [], ice: { F0: null, F1: null, D: null, G: null },
+        bench: [], discard: [],
         goals: 0, damageDealt: 0, energyAttachedThisTurn: false,
         playUsedThisTurn: false,
       };
@@ -350,18 +368,11 @@
     const state = {
       sides: [side(playerDeck), side(aiDeck)],
       turn: 0, current: 0, winner: null, log: [],
-      firstTurnNoAttack: true,
+      firstTurnNoAttack: true, format: "3on3",
     };
     for (let s = 0; s < 2; s++) {
       drawCards(state, s, BALANCE.openingHand, rng);
-      // Free mulligan until the opening hand has a player.
-      let guard = 0;
-      while (!state.sides[s].hand.some(c => c.kind === "player") && guard++ < 20) {
-        state.sides[s].deck = rng.shuffle(state.sides[s].deck.concat(state.sides[s].hand));
-        state.sides[s].hand = [];
-        drawCards(state, s, BALANCE.openingHand, rng);
-      }
-      setupActive(state, s, cardById);
+      setupIce(state, s, cardById, rng);
     }
     return state;
   }
@@ -373,26 +384,38 @@
                                  base.status.state === "dayToDay");
     return {
       id: card.id, card: base,
-      hp: base.hp - (injured ? 10 : 0),   // injured: playable, -10 HP
+      hp: base.hp - (injured ? 10 : 0),
       maxHp: base.hp - (injured ? 10 : 0),
-      energy: 0, shaken: false, shield: 0,
+      energy: 0, shaken: false, shield: 0, turnsActive: 0,
       multiplier: null, sickPenalty: sick, status: base.status,
     };
   }
 
-  function setupActive(state, s, cardById) {
+  function takePlayer(state, s, group, cardById) {
     const side = state.sides[s];
-    // Prefer a skater Active; a goalie only starts if there is no choice.
     let idx = side.hand.findIndex(c => c.kind === "player" &&
-                                       cardById[c.id].position !== "G");
-    if (idx < 0) idx = side.hand.findIndex(c => c.kind === "player");
-    const first = side.hand.splice(idx, 1)[0];
-    side.active = inPlay(first, cardById);
+      positionGroup(cardById[c.id]) === group);
+    if (idx >= 0) return side.hand.splice(idx, 1)[0];
+    idx = side.deck.findIndex(c => c.kind === "player" &&
+      positionGroup(cardById[c.id]) === group);
+    if (idx >= 0) return side.deck.splice(idx, 1)[0];
+    return null;
+  }
+
+  function setupIce(state, s, cardById, rng) {
+    const side = state.sides[s];
+    for (const slot of ICE_SLOTS) {
+      const entry = takePlayer(state, s, slotGroup(slot), cardById);
+      if (entry) side.ice[slot] = inPlay(entry, cardById);
+    }
     for (let i = side.hand.length - 1; i >= 0 && side.bench.length < BALANCE.benchMax; i--) {
       if (side.hand[i].kind === "player") {
         side.bench.push(inPlay(side.hand.splice(i, 1)[0], cardById));
       }
     }
+    const names = ICE_SLOTS.map(slot => side.ice[slot]
+      ? side.ice[slot].card.name : "empty").join(", ");
+    state.log.push({ text: "3 on 3 lines set: " + names + "." });
   }
 
   function drawCards(state, s, n, rng) {
@@ -410,15 +433,17 @@
     }
   }
 
+  function icePlayers(side) {
+    return ICE_SLOTS.map(slot => side.ice[slot]).filter(Boolean);
+  }
   function allInPlay(side) {
-    return (side.active ? [side.active] : []).concat(side.bench);
+    return icePlayers(side).concat(side.bench);
   }
 
   function checkKnockout(state, defenderSide, rng) {
     const side = state.sides[defenderSide];
     const attacker = state.sides[1 - defenderSide];
     function scoreGoal(koCard) {
-      // A Legendary star is worth 2 Goals, which checks star decks.
       const worth = koCard.rarity === "Legendary" ? 2 : 1;
       attacker.goals += worth;
       state.log.push({ text: "Goal" + (worth === 2 ? "s" : "") + " scored: " +
@@ -426,14 +451,16 @@
         " of " + BALANCE.goalsToWin + ")." });
       if (attacker.goals >= BALANCE.goalsToWin) state.winner = 1 - defenderSide;
     }
-    if (side.active && side.active.hp <= 0) {
-      const ko = side.active;
-      state.log.push({ text: ko.card.name + " is Knocked Out." });
-      side.discard.push({ kind: "player", id: ko.id });
-      side.active = null;
-      scoreGoal(ko.card);
-      if (state.winner !== null) return;
-      promoteFromBench(state, defenderSide);
+    for (const slot of ICE_SLOTS) {
+      const p = side.ice[slot];
+      if (p && p.hp <= 0) {
+        state.log.push({ text: p.card.name + " is Knocked Out." });
+        side.discard.push({ kind: "player", id: p.id });
+        side.ice[slot] = null;
+        scoreGoal(p.card);
+        if (state.winner !== null) return;
+        replaceFromBench(state, defenderSide, slot);
+      }
     }
     for (let i = side.bench.length - 1; i >= 0; i--) {
       if (side.bench[i].hp <= 0) {
@@ -445,38 +472,51 @@
         if (state.winner !== null) return;
       }
     }
-    if (!side.active && !side.bench.length) {
+    if (!icePlayers(side).length && !side.bench.length) {
       state.winner = 1 - defenderSide;
       state.log.push({ text: "No players left in play." });
     }
   }
 
-  function promoteFromBench(state, s) {
+  function replaceFromBench(state, s, slot) {
     const side = state.sides[s];
-    if (!side.bench.length) return;
-    // EBUG emergency call-up: free promotion with 1 Energy.
-    let idx = side.bench.findIndex(p => p.card.isEbug);
-    if (idx < 0) idx = side.bench.reduce(
-      (best, p, i) => (p.hp > side.bench[best].hp ? i : best), 0);
-    side.active = side.bench.splice(idx, 1)[0];
-    if (side.active.card.isEbug) {
-      side.active.energy += 1;
-      state.log.push({ text: "Emergency Call-Up: " + side.active.card.name +
+    const group = slotGroup(slot);
+    let idx = side.bench.findIndex(p => p.card.isEbug && group === "G");
+    if (idx < 0) {
+      const candidates = side.bench
+        .map((p, i) => ({ p: p, i: i }))
+        .filter(x => positionGroup(x.p.card) === group)
+        .sort((a, b) => b.p.hp - a.p.hp);
+      idx = candidates.length ? candidates[0].i : -1;
+    }
+    if (idx < 0) {
+      state.log.push({ text: "No " +
+        (group === "F" ? "forward" : group === "D" ? "defenseman" : "goalie") +
+        " left on the Bench. That spot stays empty." });
+      return;
+    }
+    side.ice[slot] = side.bench.splice(idx, 1)[0];
+    if (side.ice[slot].card.isEbug) {
+      side.ice[slot].energy += 1;
+      state.log.push({ text: "Emergency Call-Up: " + side.ice[slot].card.name +
                        " (EBUG, No. 00) enters with 1 Shift Energy." });
     } else {
-      state.log.push({ text: side.active.card.name + " moves to Active." });
+      state.log.push({ text: side.ice[slot].card.name + " jumps over the boards." });
     }
   }
 
-  /* Attack resolution with stat rolls. Returns log entries. */
-  function attack(state, s, attackIndex, rng) {
+  /* Attack with one on-ice skater (or the goalie) at one opposing
+     on-ice player. Defaults: strongest skater at the goalie. */
+  function attack(state, s, attackIndex, rng, attackerSlot, targetSlot) {
     const me = state.sides[s], foe = state.sides[1 - s];
     if (state.winner !== null) return;
     if (state.turn === 0 && state.firstTurnNoAttack) {
       state.log.push({ text: "No attacking in the opening round. Set your lines first." });
       return;
     }
-    const attacker = me.active, defender = foe.active;
+    attackerSlot = attackerSlot || "F0";
+    targetSlot = targetSlot || (foe.ice.G ? "G" : "F0");
+    const attacker = me.ice[attackerSlot], defender = foe.ice[targetSlot];
     if (!attacker || !defender) return;
     if (attacker.shaken) {
       state.log.push({ text: attacker.card.name + " is Shaken and cannot attack." });
@@ -492,7 +532,6 @@
     let damage = move.damage;
     const notes = [];
 
-    // Multiplier attachment.
     if (attacker.multiplier && attacker.multiplier.scope === "attack") {
       const m = attacker.multiplier;
       if (m.id === "mult-hat-trick") {
@@ -512,7 +551,6 @@
       attacker.multiplier = null;
     }
 
-    // Attack effects that modify damage or state.
     if (move.effect === "coinBonus20") {
       const p = critChance(attacker.card);
       const roll = rng.float();
@@ -535,7 +573,6 @@
                  (attacker.status.label || "day-to-day").toLowerCase() +
                  ": first attack -10 damage.");
     }
-    // Weakness / resistance: flat 20, never double.
     if (defender.card.weakness === attacker.card.style) {
       damage += 20; notes.push("Weakness (" + defender.card.weakness + "): +20.");
     }
@@ -543,7 +580,11 @@
       damage = Math.max(0, damage - 20);
       notes.push("Resistance (" + defender.card.resistance + "): -20.");
     }
-    // Goalie save roll, weighted by real save percentage.
+    // The lone defenseman blocks shots aimed at the forwards.
+    if (targetSlot !== "D" && targetSlot !== "G" && foe.ice.D && damage > 0) {
+      damage = Math.max(0, damage - 10);
+      notes.push(foe.ice.D.card.name + " blocked the lane: -10.");
+    }
     if (defender.card.position === "G" && damage > 0) {
       const p = saveChance(defender.card);
       const roll = rng.float();
@@ -558,8 +599,6 @@
         notes.push("Save Stat Roll " + Math.round(roll * 100) + " vs " +
                    Math.round(p * 100) + "% (save %): no save.");
       }
-      // Last Line ability, but at least 10 always gets through, and a
-      // fatigued goalie (3+ straight turns Active) loses it.
       if ((defender.turnsActive || 0) < 3) {
         damage = Math.max(damage > 0 ? 10 : 0, damage - 20);
       } else {
@@ -580,9 +619,9 @@
     defender.hp -= damage;
     me.damageDealt += damage;
     state.log.push({ text: attacker.card.name + " used " + move.name +
-                     " for " + damage + " damage. " + notes.join(" ") });
+                     " on " + defender.card.name + " for " + damage +
+                     " damage. " + notes.join(" ") });
 
-    // Secondary effects.
     switch (move.effect) {
       case "draw1": {
         const p = faceoffChance(attacker.card);
@@ -598,7 +637,7 @@
         break;
       }
       case "benchHeal20": {
-        const hurt = me.bench.filter(p => p.hp < p.maxHp)
+        const hurt = allInPlay(me).filter(p => p.hp < p.maxHp)
           .sort((a, b) => a.hp - b.hp)[0];
         if (hurt) { hurt.hp = Math.min(hurt.maxHp, hurt.hp + 20);
           state.log.push({ text: hurt.card.name + " healed 20." }); }
@@ -611,7 +650,8 @@
         }
         break;
       case "splash10": {
-        const target = foe.bench.slice().sort((a, b) => a.hp - b.hp)[0];
+        const target = icePlayers(foe).filter(p => p !== defender)
+          .sort((a, b) => a.hp - b.hp)[0];
         if (target) { target.hp -= 10;
           state.log.push({ text: target.card.name + " took 10 splash damage." }); }
         break;
@@ -637,7 +677,7 @@
 
   function endTurn(state, rng) {
     const ending = state.sides[state.current];
-    if (ending.active) ending.active.turnsActive = (ending.active.turnsActive || 0) + 1;
+    for (const p of icePlayers(ending)) p.turnsActive = (p.turnsActive || 0) + 1;
     for (const p of ending.bench) p.turnsActive = 0;
     state.current = 1 - state.current;
     if (state.current === 0) {
@@ -679,24 +719,43 @@
     const side = state.sides[s];
     const card = side.hand[handIndex];
     if (!card || card.kind !== "player") return false;
-    if (side.bench.length >= BALANCE.benchMax) return false;
+    // Fill an empty ice spot first, otherwise the Bench.
+    const group = positionGroup(cardById[card.id]);
+    const emptySlot = ICE_SLOTS.find(slot =>
+      slotGroup(slot) === group && !side.ice[slot]);
     side.hand.splice(handIndex, 1);
+    if (emptySlot) {
+      side.ice[emptySlot] = inPlay(card, cardById);
+      state.log.push({ text: cardById[card.id].name + " jumps on the ice." });
+      return true;
+    }
+    if (side.bench.length >= BALANCE.benchMax) {
+      side.hand.splice(handIndex, 0, card);
+      return false;
+    }
     side.bench.push(inPlay(card, cardById));
     state.log.push({ text: cardById[card.id].name + " to the Bench." });
     return true;
   }
 
-  function retreat(state, s, benchIndex) {
+  /* Line change: swap an on-ice player with a Bench player from the
+     same position group, paying the retreat Energy cost. */
+  function retreat(state, s, benchIndex, slot) {
     const side = state.sides[s];
-    if (!side.active || !side.bench[benchIndex]) return false;
-    const cost = side.active.card.retreat;
-    if (side.active.energy < cost) return false;
-    side.active.energy -= cost;
-    const old = side.active;
-    side.active = side.bench[benchIndex];
+    const incoming = side.bench[benchIndex];
+    if (!incoming) return false;
+    slot = slot || ICE_SLOTS.find(sl => side.ice[sl] &&
+      positionGroup(side.ice[sl].card) === positionGroup(incoming.card));
+    if (!slot || !side.ice[slot]) return false;
+    if (positionGroup(incoming.card) !== slotGroup(slot)) return false;
+    const cost = side.ice[slot].card.retreat;
+    if (side.ice[slot].energy < cost) return false;
+    side.ice[slot].energy -= cost;
+    const old = side.ice[slot];
+    side.ice[slot] = incoming;
     side.bench[benchIndex] = old;
-    state.log.push({ text: old.card.name + " retreated. " +
-                     side.active.card.name + " is Active." });
+    state.log.push({ text: old.card.name + " came off. " +
+                     incoming.card.name + " is on the ice." });
     return true;
   }
 
@@ -724,22 +783,33 @@
     side.playUsedThisTurn = true;
     switch (card.effect) {
       case "attach2": {
+        const skater = ["F0", "F1", "D"].map(sl => side.ice[sl])
+          .filter(Boolean).sort((a, b) => b.card.rating - a.card.rating)[0];
         let n = 0;
-        while (n < 2) {
+        while (n < 2 && skater) {
           const idx = side.hand.findIndex(c => c.kind === "energy");
-          if (idx < 0 || !side.active) break;
-          side.hand.splice(idx, 1); side.active.energy++; n++;
+          if (idx < 0) break;
+          side.hand.splice(idx, 1); skater.energy++; n++;
         }
-        state.log.push({ text: "Power Play: attached " + n + " Shift Energy." });
+        state.log.push({ text: "Power Play: attached " + n + " Shift Energy" +
+          (skater ? " to " + skater.card.name : "") + "." });
         break;
       }
-      case "switchFree":
-        if (side.bench.length && side.active) {
-          const old = side.active;
-          side.active = side.bench[0]; side.bench[0] = old;
+      case "switchFree": {
+        const hurt = ICE_SLOTS.filter(sl => side.ice[sl])
+          .sort((a, b) => side.ice[a].hp - side.ice[b].hp)[0];
+        if (hurt) {
+          const idx = side.bench.findIndex(p =>
+            positionGroup(p.card) === slotGroup(hurt) && p.hp > side.ice[hurt].hp);
+          if (idx >= 0) {
+            const old = side.ice[hurt];
+            side.ice[hurt] = side.bench[idx];
+            side.bench[idx] = old;
+          }
         }
         state.log.push({ text: "Line Change: free switch." });
         break;
+      }
       case "heal40": {
         const targets = allInPlay(side).filter(p => p.hp < p.maxHp)
           .sort((a, b) => a.hp - b.hp);
@@ -763,49 +833,77 @@
         state.log.push({ text: "Trade Deadline: searched a Player card." });
         break;
       }
-      case "gust":
-        if (foe.bench.length && foe.active) {
-          const hurt = foe.bench.slice().sort((a, b) => a.hp - b.hp)[0];
-          const i = foe.bench.indexOf(hurt);
-          const old = foe.active;
-          foe.active = hurt; foe.bench[i] = old;
-          state.log.push({ text: "Icing: " + hurt.card.name + " dragged to Active." });
+      case "gust": {
+        const slot = ["F0", "F1"].find(sl => foe.ice[sl]);
+        if (slot) {
+          const idx = foe.bench.findIndex(p => positionGroup(p.card) === "F");
+          if (idx >= 0) {
+            const old = foe.ice[slot];
+            foe.ice[slot] = foe.bench[idx];
+            foe.bench[idx] = old;
+            state.log.push({ text: "Icing: " + foe.ice[slot].card.name +
+                             " dragged on the ice." });
+          }
         }
         break;
+      }
     }
     return true;
   }
 
   /* ---------------- AI ----------------
-     Same rules, same cap. Difficulty = deck salary target and how
-     often it picks the best move. It never sees the player's hand. */
+     Same rules, same actual salary cap. Difficulty is deck cap-hit
+     target and how often it picks the best move. */
   const AI_TIERS = {
-    rookie: { salary: 1150, bestMoveChance: 0.55, label: "Rookie" },
-    pro: { salary: 2050, bestMoveChance: 0.85, label: "Pro" },
-    allstar: { salary: 2550, bestMoveChance: 1.0, label: "All-Star" },
+    rookie: { salary: 42000000, maxRating: 78, bestMoveChance: 0.55, label: "Rookie" },
+    pro: { salary: 78000000, maxRating: 90, bestMoveChance: 0.85, label: "Pro" },
+    allstar: { salary: 101000000, maxRating: 99, bestMoveChance: 1.0, label: "All-Star" },
   };
+
+  function attackOptions(state, s) {
+    const me = state.sides[s], foe = state.sides[1 - s];
+    const options = [];
+    for (const slot of ICE_SLOTS) {
+      const p = me.ice[slot];
+      if (!p || p.shaken) continue;
+      p.card.attacks.forEach((a, i) => {
+        if (p.energy < a.cost) return;
+        for (const targetSlot of ICE_SLOTS) {
+          const target = foe.ice[targetSlot];
+          if (!target) continue;
+          let score = a.damage;
+          if (a.damage >= target.hp) score += 120;
+          if (target.card.rarity === "Legendary") score += 40;
+          if (targetSlot === "G") score += 15;
+          options.push({ slot: slot, attackIndex: i, targetSlot: targetSlot,
+                         damage: a.damage, score: score, move: a,
+                         attacker: p, target: target });
+        }
+      });
+    }
+    return options.sort((a, b) => b.score - a.score);
+  }
 
   function aiTakeTurn(state, s, cardById, rng, tier) {
     const side = state.sides[s];
     if (state.winner !== null) return;
-    // Bench players from hand.
     for (let i = side.hand.length - 1; i >= 0; i--) {
       if (side.hand[i].kind === "player" && side.bench.length < BALANCE.benchMax) {
         benchFromHand(state, s, i, cardById);
       }
     }
-    // Play a special if it clearly helps.
     for (let i = 0; i < side.hand.length; i++) {
       const entry = side.hand[i];
       if (entry.kind !== "special") continue;
       const card = SPECIAL_BY_ID[entry.id];
+      const skaters = icePlayers(side).filter(p => p.card.position !== "G");
       if (card.kind === "multiplier" && card.scope === "attack" &&
-          side.active && !side.active.multiplier && side.active.energy >= 2) {
+          skaters.some(p => !p.multiplier && p.energy >= 2)) {
         playSpecial(state, s, i, 0, cardById, rng);
         break;
       }
-      if (card.effect === "heal40" && side.active &&
-          side.active.hp <= side.active.maxHp - 40) {
+      if (card.effect === "heal40" &&
+          allInPlay(side).some(p => p.hp <= p.maxHp - 40)) {
         playSpecial(state, s, i, 0, cardById, rng);
         break;
       }
@@ -814,47 +912,43 @@
         break;
       }
     }
-    // Attach energy: to Active if it can attack soon, else best bench.
+    // Attach Energy to the skater closest to a big attack.
     const targets = allInPlay(side);
-    let targetIdx = 0;
-    const active = side.active;
-    if (active) {
-      const bestCost = Math.max.apply(null, active.card.attacks.map(a => a.cost));
-      if (active.energy >= bestCost && side.bench.length) {
-        targetIdx = 1 + side.bench.reduce(
-          (best, p, i) => (p.card.rating > side.bench[best].card.rating ? i : best), 0);
-      }
-    }
+    let targetIdx = 0, bestScore = -1;
+    targets.forEach((p, i) => {
+      if (p.card.position === "G") return;
+      const nextCost = Math.min.apply(null,
+        p.card.attacks.filter(a => a.cost > p.energy).map(a => a.cost).concat([99]));
+      const score = p.card.rating - (nextCost === 99 ? 40 : 0);
+      if (score > bestScore) { bestScore = score; targetIdx = i; }
+    });
     if (tier === "rookie" && rng.chance(0.35) && targets.length > 1) {
       targetIdx = rng.int(targets.length);
     }
     attachEnergy(state, s, targetIdx);
-    // Retreat a nearly-dead Active if a healthy bench option exists.
-    if (active && active.hp <= 30 && side.bench.length &&
-        active.energy >= active.card.retreat &&
-        tier !== "rookie" && rng.chance(AI_TIERS[tier].bestMoveChance)) {
-      const healthy = side.bench.findIndex(p => p.hp >= 80);
-      if (healthy >= 0) retreat(state, s, healthy);
+    // Line change for a nearly-dead skater.
+    if (tier !== "rookie" && rng.chance(AI_TIERS[tier].bestMoveChance)) {
+      for (const slot of ICE_SLOTS) {
+        const p = side.ice[slot];
+        if (p && p.hp <= 30 && p.energy >= p.card.retreat) {
+          const idx = side.bench.findIndex(b =>
+            positionGroup(b.card) === slotGroup(slot) && b.hp >= 80);
+          if (idx >= 0) { retreat(state, s, idx, slot); break; }
+        }
+      }
     }
-    // Attack with the strongest affordable move (sometimes not, on Rookie).
-    const now = side.active;
-    if (!now) { endTurn(state, rng); return; }
-    const affordable = now.card.attacks
-      .map((a, i) => ({ a: a, i: i }))
-      .filter(x => now.energy >= x.a.cost);
-    if (!affordable.length) { endTurn(state, rng); return; }
-    affordable.sort((x, y) => y.a.damage - x.a.damage);
+    const options = attackOptions(state, s);
+    if (!options.length) { endTurn(state, rng); return; }
     const pickBest = rng.chance(AI_TIERS[tier].bestMoveChance);
-    const choice = pickBest ? affordable[0] : rng.pick(affordable);
-    attack(state, s, choice.i, rng);
+    const choice = pickBest ? options[0] : rng.pick(options);
+    attack(state, s, choice.attackIndex, rng, choice.slot, choice.targetSlot);
   }
-
 
   /* The best move the AI can see right now, for practice hints and
      for explaining auto play. Public information only. */
   function bestMove(state, s) {
-    const side = state.sides[s], foe = state.sides[1 - s];
-    if (state.winner !== null || !side.active) return null;
+    const side = state.sides[s];
+    if (state.winner !== null || !icePlayers(side).length) return null;
     const benchable = side.hand.findIndex(c => c.kind === "player");
     if (benchable >= 0 && side.bench.length < BALANCE.benchMax) {
       return { action: "bench", handIndex: benchable,
@@ -865,24 +959,24 @@
       const targets = allInPlay(side);
       let best = 0, bestScore = -1;
       targets.forEach((p, i) => {
+        if (p.card.position === "G") return;
         const nextCost = Math.min.apply(null,
           p.card.attacks.filter(a => a.cost > p.energy).map(a => a.cost).concat([99]));
-        const score = p.card.rating - (nextCost === 99 ? 40 : 0) +
-          (i === 0 ? 12 : 0);
+        const score = p.card.rating - (nextCost === 99 ? 40 : 0);
         if (score > bestScore) { bestScore = score; best = i; }
       });
       return { action: "attach", targetIndex: best,
                text: "Attach Shift Energy to " + targets[best].card.name + "." };
     }
-    const affordable = side.active.card.attacks
-      .map((a, i) => ({ a: a, i: i }))
-      .filter(x => side.active.energy >= x.a.cost)
-      .sort((x, y) => y.a.damage - x.a.damage);
-    if (affordable.length && !(state.turn === 0)) {
-      const ko = foe.active && affordable[0].a.damage >= foe.active.hp;
-      return { action: "attack", attackIndex: affordable[0].i,
-               text: "Attack with " + affordable[0].a.name + " for " +
-                     affordable[0].a.damage + " damage" +
+    const options = attackOptions(state, s);
+    if (options.length && state.turn !== 0) {
+      const best = options[0];
+      const ko = best.damage >= best.target.hp;
+      return { action: "attack", attackIndex: best.attackIndex,
+               attackerSlot: best.slot, targetSlot: best.targetSlot,
+               text: "Attack " + best.target.card.name + " with " +
+                     best.attacker.card.name + " using " + best.move.name +
+                     " for " + best.damage + " damage" +
                      (ko ? ". That scores a Goal." : ".") };
     }
     return { action: "endTurn",
@@ -958,7 +1052,7 @@
       errors.push("Fantasy roster needs 3 forwards, 2 defensemen, 1 goalie.");
     const salary = deckSalary(cards);
     if (salary > BALANCE.fantasyCap)
-      errors.push("Salary " + salary + " is over the " + BALANCE.fantasyCap + " Puck cap.");
+      errors.push("Cap hit " + money(salary) + " is over the " + money(BALANCE.fantasyCap) + " fantasy cap.");
     if (new Set(ids).size !== ids.length) errors.push("Duplicate player.");
     return { ok: errors.length === 0, errors: errors, salary: salary };
   }
@@ -968,7 +1062,7 @@
     SPECIAL_CARDS, SPECIAL_BY_ID, isSpecial, AI_TIERS, FANTASY_SCORING,
     SeededRNG, SecureRNG, makeRng, rollPack,
     critChance, saveChance, faceoffChance, formModifier, bestMove,
-    deckSalary, validateDeck, buildAutoDeck,
+    deckSalary, validateDeck, buildAutoDeck, capHitOf, money, positionGroup, ICE_SLOTS, icePlayers, attackOptions,
     newBattle, attack, endTurn, attachEnergy, benchFromHand,
     retreat, playSpecial, aiTakeTurn, allInPlay,
     fantasyPoints, simulateFantasyRound, validateFantasy,

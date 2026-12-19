@@ -3,12 +3,37 @@
   "use strict";
   const G = window.PuckClash;
   const $ = sel => document.querySelector(sel);
+
+  /* Dark and light mode toggle, saved on the device. */
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    try { localStorage.setItem("puckclash-theme", theme); } catch (e) {}
+    const btn = $("theme-toggle");
+    if (btn) btn.textContent = theme === "light" ? "Dark mode" : "Light mode";
+  }
+  (function initTheme() {
+    let saved = null;
+    try { saved = localStorage.getItem("puckclash-theme"); } catch (e) {}
+    if (!saved && window.matchMedia &&
+        window.matchMedia("(prefers-color-scheme: light)").matches) {
+      saved = "light";
+    }
+    applyTheme(saved === "light" ? "light" : "dark");
+    const btn = $("theme-toggle");
+    if (btn) btn.addEventListener("click", function () {
+      const now = document.documentElement.getAttribute("data-theme");
+      applyTheme(now === "light" ? "dark" : "light");
+    });
+  })();
+
   const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g,
     c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   let snap = null;          // live NHL snapshot
   let cardById = {};
   let battle = null;
+  let selectedAttackerSlot = "F0";
+  let selectedTargetSlot = "G";
   let battleTier = "rookie";
   let battleRewardPaid = false;
   let packReveal = null;
@@ -120,7 +145,7 @@
   }
   function newSave() {
     const rng = G.makeRng();
-    const starter = G.buildAutoDeck(snap.cards, rng, 2050);
+    const starter = G.buildAutoDeck(snap.cards, rng, 82000000, capCeiling());
     const collection = {};
     for (const id of starter.playerIds) collection[id] = 1;
     for (const id of starter.specialIds) collection[id] = (collection[id] || 0) + 1;
@@ -214,7 +239,8 @@
       '<div class="meta">HP ' + card.hp + " | " + esc(card.style) +
       " | Weak " + esc(card.weakness) + " | Resist " + esc(card.resistance) +
       " | Retreat " + card.retreat + "</div>" +
-      '<div class="meta">Cap Hit ' + card.value + " Pucks</div>" +
+      '<div class="meta">Cap Hit ' + G.money(G.capHitOf(card)) +
+      (card.capHitEstimated ? " (estimated)" : " (actual contract)") + "</div>" +
       '<div class="meta">' + esc(statsLine(card)) + "</div>" +
       '<div class="attacks">' + card.attacks.map(a =>
         "<div><strong>" + esc(a.name) + "</strong> (" + a.cost + " Energy) " +
@@ -263,6 +289,7 @@
   }
 
   function renderAll() {
+    migrateDeck();
     if (!snap) return;
     renderPlay(); renderPacks(); renderCollection();
     renderDeck(); renderFantasy(); renderLive(); renderHelp();
@@ -303,8 +330,8 @@
         "<p>Score <strong>4 Goals</strong> by Knocking Out opposing players to win. " +
         "Legendary stars are worth 2 Goals. Win Pucks, then spend them on card packs.</p>" +
         '<p class="muted">Record: ' + save.wins + " wins, " + save.losses +
-        " losses | Deck Cap Hit " + deckSalary() + " of " +
-        G.BALANCE.deckSalaryCap + " Pucks</p>" +
+        " losses | Deck Cap Hit " + G.money(deckSalary()) + " of the actual NHL cap " +
+        G.money(capCeiling()) + "</p>" +
         "<h3>Play against the CPU</h3>" +
         Object.keys(G.AI_TIERS).map(tier =>
           '<button class="btn" data-start="' + tier + '">Play ' + G.AI_TIERS[tier].label +
@@ -360,11 +387,31 @@
     }
     renderBattle();
   }
+  function capCeiling() {
+    return (snap && snap.salaryCap && snap.salaryCap.ceiling) ||
+      G.BALANCE.deckSalaryCap;
+  }
+  function migrateDeck() {
+    if (!save || !save.deck || !snap) return;
+    const check = G.validateDeck(save.deck.playerIds, save.deck.specialIds,
+      cardById, capCeiling());
+    if (check.ok) return;
+    const owned = Object.keys(save.collection || {})
+      .map(id => cardById[id]).filter(Boolean);
+    const built = G.buildAutoDeck(owned.length >= 16 ? owned : snap.cards,
+      G.makeRng(), 82000000, capCeiling());
+    if (built.playerIds.length === 16) {
+      save.deck = { playerIds: built.playerIds, specialIds: built.specialIds };
+      for (const id of built.playerIds)
+        if (!save.collection[id]) save.collection[id] = 1;
+      persist();
+    }
+  }
   function deckSalary() {
     return G.deckSalary(save.deck.playerIds.map(id => cardById[id]).filter(Boolean));
   }
   function deckIsLegal() {
-    const check = G.validateDeck(save.deck.playerIds, save.deck.specialIds, cardById);
+    const check = G.validateDeck(save.deck.playerIds, save.deck.specialIds, cardById, capCeiling());
     if (!check.ok) {
       toast("Fix your deck first: " + check.errors[0]);
       goTab("deck");
@@ -381,10 +428,10 @@
     const rng = G.makeRng();
     let opponentDeck;
     if (mode === "pass") {
-      opponentDeck = G.buildAutoDeck(snap.cards, rng, 2050);
+      opponentDeck = G.buildAutoDeck(snap.cards, rng, 82000000, capCeiling());
       playerNames = ["Player 1", "Player 2"];
     } else {
-      opponentDeck = G.buildAutoDeck(snap.cards, rng, G.AI_TIERS[tier].salary);
+      opponentDeck = G.buildAutoDeck(snap.cards, rng, G.AI_TIERS[tier].salary, capCeiling(), G.AI_TIERS[tier].maxRating);
       playerNames = ["You", G.AI_TIERS[tier].label + " CPU"];
     }
     battle = G.newBattle(save.deck, opponentDeck, cardById, rng);
@@ -504,7 +551,7 @@
   }
 
   function inPlayHtml(p, sideIdx, idx, isActive) {
-    if (!p) return '<div class="card"><div class="name">No Active player</div></div>';
+    if (!p) return '<div class="card"><div class="name">Empty spot</div><div class="meta">No replacement on the Bench</div></div>';
     const pct = Math.max(0, Math.round(100 * p.hp / p.maxHp));
     const mine = sideIdx === viewSide() && canAct();
     return '<div class="card rarity-' + esc(p.card.rarity) + '">' +
@@ -584,22 +631,43 @@
           "Play best move</button></div>";
       }
     }
-    html += "<h3>" + esc(playerNames[1 - vs]) + " Active</h3>" +
-      '<div class="active-card">' + inPlayHtml(foe.active, 1 - vs, 0, true) + "</div>";
+    const slotLabels = { F0: "Forward", F1: "Forward", D: "Defenseman", G: "Goalie" };
+    function iceHtml(side, sideIdx) {
+      return '<div class="ice-row">' + G.ICE_SLOTS.map((slot, i) =>
+        '<div class="ice-slot"><div class="slot-label">' + slotLabels[slot] + "</div>" +
+        inPlayHtml(side.ice[slot], sideIdx, i, true) + "</div>").join("") + "</div>";
+    }
+    html += "<h3>" + esc(playerNames[1 - vs]) + " on the ice (3 on 3)</h3>" +
+      iceHtml(foe, 1 - vs);
     html += "<h3>" + esc(playerNames[1 - vs]) + " Bench</h3>" +
       '<div class="bench-row">' +
-      foe.bench.map((p, i) => inPlayHtml(p, 1 - vs, i + 1, false)).join("") + "</div>";
+      foe.bench.map((p, i) => inPlayHtml(p, 1 - vs, 4 + i, false)).join("") + "</div>";
     html += "<h3>" + esc(playerNames[vs]) + " Bench</h3>" +
       '<div class="bench-row">' +
-      me.bench.map((p, i) => inPlayHtml(p, vs, i + 1, false)).join("") + "</div>";
-    html += "<h3>" + esc(playerNames[vs]) + " Active</h3>" +
-      '<div class="active-card">' + inPlayHtml(me.active, vs, 0, true) + "</div>";
+      me.bench.map((p, i) => inPlayHtml(p, vs, 4 + i, false)).join("") + "</div>";
+    html += "<h3>" + esc(playerNames[vs]) + " on the ice (2 forwards, 1 defenseman, 1 goalie)</h3>" +
+      iceHtml(me, vs);
 
-    if (myTurn && me.active) {
-      html += "<h3>Attacks</h3>" + me.active.card.attacks.map((a, i) =>
-        '<button class="btn" data-attack="' + i + '"' +
-        (me.active.energy < a.cost ? " disabled" : "") + ">" +
-        esc(a.name) + " | " + a.cost + " Energy | " + a.damage + " damage</button>").join("");
+    if (myTurn) {
+      if (!me.ice[selectedAttackerSlot])
+        selectedAttackerSlot = G.ICE_SLOTS.find(sl => me.ice[sl]) || "F0";
+      if (!foe.ice[selectedTargetSlot])
+        selectedTargetSlot = G.ICE_SLOTS.find(sl => foe.ice[sl]) || "G";
+      const attacker = me.ice[selectedAttackerSlot];
+      html += "<h3>Attacker</h3>" + G.ICE_SLOTS.filter(sl => me.ice[sl]).map(sl =>
+        '<button class="btn small' + (sl === selectedAttackerSlot ? "" : " secondary") +
+        '" data-attacker-slot="' + sl + '">' + esc(me.ice[sl].card.name) +
+        " (" + slotLabels[sl] + ")</button>").join("");
+      html += "<h3>Target</h3>" + G.ICE_SLOTS.filter(sl => foe.ice[sl]).map(sl =>
+        '<button class="btn small' + (sl === selectedTargetSlot ? "" : " secondary") +
+        '" data-target-slot="' + sl + '">' + esc(foe.ice[sl].card.name) +
+        " (" + slotLabels[sl] + ")</button>").join("");
+      if (attacker) {
+        html += "<h3>Attacks</h3>" + attacker.card.attacks.map((a, i) =>
+          '<button class="btn" data-attack="' + i + '"' +
+          (attacker.energy < a.cost ? " disabled" : "") + ">" +
+          esc(a.name) + " | " + a.cost + " Energy | " + a.damage + " damage</button>").join("");
+      }
       html += '<button class="btn secondary" id="end-turn">End turn</button>';
     }
     if (battle.winner === null) {
@@ -629,8 +697,15 @@
     if (log) log.scrollTop = log.scrollHeight;
 
     const side = actingSide();
+    el.querySelectorAll("[data-attacker-slot]").forEach(b => b.onclick = () => {
+      selectedAttackerSlot = b.dataset.attackerSlot; renderBattle();
+    });
+    el.querySelectorAll("[data-target-slot]").forEach(b => b.onclick = () => {
+      selectedTargetSlot = b.dataset.targetSlot; renderBattle();
+    });
     el.querySelectorAll("[data-attack]").forEach(b => b.onclick = () => {
-      G.attack(battle, side, Number(b.dataset.attack), battle.rng);
+      G.attack(battle, side, Number(b.dataset.attack), battle.rng,
+        selectedAttackerSlot, selectedTargetSlot);
       afterPlayerAction();
     });
     el.querySelectorAll("[data-attach]").forEach(b => b.onclick = () => {
@@ -640,13 +715,12 @@
     });
     el.querySelectorAll("[data-bench]").forEach(b => b.onclick = () => {
       if (!G.benchFromHand(battle, side, Number(b.dataset.bench), cardById))
-        toast("Your Bench is full (5 players).");
+        toast("Your Bench is full (6 players).");
       afterMinorAction();
     });
     el.querySelectorAll("[data-retreat]").forEach(b => b.onclick = () => {
       if (!G.retreat(battle, side, Number(b.dataset.retreat)))
-        toast("Your Active player needs " +
-          battle.sides[side].active.card.retreat + " Energy to retreat.");
+        toast("That line change needs more Energy on the player coming off.");
       afterMinorAction();
     });
     el.querySelectorAll("[data-special]").forEach(b => b.onclick = () => {
@@ -713,7 +787,7 @@
     else if (hint.action === "attach")
       G.attachEnergy(battle, 0, hint.targetIndex);
     else if (hint.action === "attack") {
-      G.attack(battle, 0, hint.attackIndex, battle.rng);
+      G.attack(battle, 0, hint.attackIndex, battle.rng, hint.attackerSlot, hint.targetSlot);
       afterPlayerAction();
       return;
     } else {
@@ -881,8 +955,8 @@
   /* ---------- Deck builder ---------- */
   function renderDeck() {
     const el = $("#tab-deck");
-    const check = G.validateDeck(save.deck.playerIds, save.deck.specialIds, cardById);
-    const pct = Math.min(100, Math.round(100 * check.salary / G.BALANCE.deckSalaryCap));
+    const check = G.validateDeck(save.deck.playerIds, save.deck.specialIds, cardById, capCeiling());
+    const pct = Math.min(100, Math.round(100 * check.salary / capCeiling()));
     const owned = snap.cards.filter(c => save.collection[c.id])
       .sort((a, b) => b.rating - a.rating);
     el.innerHTML =
@@ -890,12 +964,14 @@
       "<p>A legal deck is " + G.BALANCE.deckPlayers + " players (max " +
       G.BALANCE.maxGoalies + " goalies, one copy of each player), " +
       G.BALANCE.deckEnergy + " Shift Energy and up to " + G.BALANCE.deckPlays +
-      " Play or Multiplier cards, under a Cap Hit of " + G.BALANCE.deckSalaryCap +
-      " Pucks. The cap is what keeps star-stacked decks balanced.</p>" +
-      "<p><strong>Cap Hit " + check.salary + " / " + G.BALANCE.deckSalaryCap +
+      " Play or Multiplier cards. Your 9 forwards, 5 defensemen and 2 goalies " +
+      "must fit under the actual NHL salary cap of " + G.money(capCeiling()) +
+      " for " + esc((snap.salaryCap && snap.salaryCap.season) || "this season") +
+      ", using each player's real contract cap hit.</p>" +
+      "<p><strong>Cap Hit " + G.money(check.salary) + " / " + G.money(capCeiling()) +
       " Pucks</strong> | " + save.deck.playerIds.length + " players | " +
       save.deck.specialIds.length + " special cards</p>" +
-      '<div class="capbar' + (check.salary > G.BALANCE.deckSalaryCap ? " over" : "") +
+      '<div class="capbar' + (check.salary > capCeiling() ? " over" : "") +
       '"><div style="width:' + pct + '%"></div></div>' +
       (check.ok ? '<p><span class="badge healthy">Deck is legal</span></p>'
                 : "<p>" + check.errors.map(e => '<span class="badge injured">' + esc(e) + "</span>").join(" ") + "</p>") +
@@ -917,12 +993,12 @@
       }).join("") + "</div></div>";
     $("#deck-auto").onclick = () => {
       const ownedCards = snap.cards.filter(c => save.collection[c.id]);
-      const built = G.buildAutoDeck(ownedCards, G.makeRng(), 2400);
+      const built = G.buildAutoDeck(ownedCards, G.makeRng(), 98000000, capCeiling());
       // Only use special cards the player actually owns.
       built.specialIds = built.specialIds.filter(id => save.collection[id]);
       save.deck = built;
       persist(); renderDeck();
-      toast("Deck auto-built. Cap Hit " + built.salary + " Pucks.");
+      toast("Deck auto-built. Cap Hit " + G.money(built.salary) + ".");
     };
     el.querySelectorAll("[data-deck-player]").forEach(b => b.onclick = () => {
       const id = b.dataset.deckPlayer;
@@ -951,7 +1027,7 @@
   function newFantasyLeague() {
     const rng = G.makeRng();
     const managers = AI_MANAGERS.map((name, i) => ({
-      name: name, points: 0, roster: draftFantasyRoster(rng, 1150 + i * 55),
+      name: name, points: 0, roster: draftFantasyRoster(rng, 38000000 + i * 1800000),
     }));
     save.fantasy = { roster: [], managers: managers, round: 1,
                      myPoints: 0, tradesUsed: 0, multiplierId: null };
@@ -959,7 +1035,7 @@
   }
   function draftFantasyRoster(rng, target) {
     const pick = (pool, ideal) => {
-      const near = pool.filter(c => c.value <= ideal * 1.8 && c.value >= ideal * 0.3 &&
+      const near = pool.filter(c => G.capHitOf(c) <= ideal * 1.8 && G.capHitOf(c) >= ideal * 0.3 &&
         c.status.state === "healthy");
       const source = (near.length ? near : pool).slice().sort((a, b) => b.rating - a.rating);
       return rng.pick(source.slice(0, Math.min(8, source.length)));
@@ -979,7 +1055,7 @@
     if (!save.fantasy) {
       el.innerHTML = '<div class="panel"><h2>Fantasy hockey league</h2>' +
         "<p>Like a fantasy hockey league: draft 3 forwards, 2 defensemen and 1 goalie " +
-        "under a " + G.BALANCE.fantasyCap + " Puck salary cap, then score points from " +
+        "under a " + G.money(G.BALANCE.fantasyCap) + " cap (half the actual NHL ceiling), then score points from " +
         "real NHL stats. Goals, assists, shots and plus/minus for skaters; wins, saves, " +
         "goals against and shutouts for goalies. Injured players score 0, sick and " +
         "day-to-day players may be scratched, and trades update automatically when a " +
@@ -1003,7 +1079,7 @@
     candidates = candidates.slice(0, 60);
     el.innerHTML =
       '<div class="panel"><h2>Fantasy league | Round ' + f.round + "</h2>" +
-      "<p>Salary <strong>" + check.salary + " / " + G.BALANCE.fantasyCap +
+      "<p>Cap Hit <strong>" + G.money(check.salary) + " / " + G.money(G.BALANCE.fantasyCap) +
       " Pucks</strong> | Trades used this round: " + f.tradesUsed +
       " (first trade free, then " + G.BALANCE.fantasyTradeCost +
       " Pucks, injured swaps always free)</p>" +
@@ -1068,7 +1144,7 @@
       toast("Fantasy Multiplier attached for this round.");
     });
     $("#fantasy-auto").onclick = () => {
-      f.roster = draftFantasyRoster(G.makeRng(), G.BALANCE.fantasyCap - 60);
+      f.roster = draftFantasyRoster(G.makeRng(), G.BALANCE.fantasyCap - 2000000);
       persist(); renderFantasy();
     };
     $("#fantasy-sim").onclick = () => simulateRound();
@@ -1177,6 +1253,19 @@
       snap.counts.sick + " sick | " + snap.counts.dayToDay + " day-to-day | " +
       snap.counts.ebugs + " emergency backup goalies</p></div>" +
       gamesHtml() + hotHtml() +
+      '<div class="panel"><h3>Actual NHL salary cap</h3>' +
+      "<p>The " + esc((snap.salaryCap && snap.salaryCap.season) || "") +
+      " ceiling is <strong>" + G.money(capCeiling()) + "</strong> and the floor is " +
+      G.money((snap.salaryCap && snap.salaryCap.floor) || 76900000) +
+      ". Your deck must fit under the ceiling using each player's real " +
+      "contract cap hit (" + ((snap.salaryCap && snap.salaryCap.actualCapHits) || 0) +
+      " actual cap hits in the latest sync; the rest are labelled estimated). " +
+      "Team totals below count each club's top 23 cap hits.</p><table>" +
+      "<tr><th>Team</th><th>Cap Hit</th><th>Cap Space</th></tr>" +
+      snap.teams.slice().sort((a, b) => (b.capHitTotal || 0) - (a.capHitTotal || 0)).map(t =>
+        "<tr><td>" + esc(t.name) + "</td><td>" + G.money(t.capHitTotal || 0) +
+        "</td><td>" + G.money(t.capSpace || 0) + "</td></tr>").join("") +
+      "</table></div>" +
       '<div class="panel"><h3>Standings</h3><table>' +
       "<tr><th>Team</th><th>Division</th><th>W</th><th>L</th><th>OTL</th><th>PTS</th></tr>" +
       snap.teams.slice().sort((a, b) => b.points - a.points).map(t =>
@@ -1214,14 +1303,11 @@
       "and a ready-made deck.</li>" +
       "<li>Start with <strong>Practice</strong> if this is your first game. " +
       "It explains every turn and can play the best move for you.</li>" +
-      "<li>Your Active player stands in front. Up to 5 more players wait on " +
-      "your Bench. Nobody may attack in the opening round, so use it to set " +
-      "your lines.</li>" +
+      "<li>Matches are <strong>3 on 3</strong>: each side ices <strong>2 forwards, 1 defenseman and 1 goalie</strong>, with reserves on the Bench. Nobody may attack in the opening round, so use it to set your lines.</li>" +
       "<li>On your turn, move players from your hand to the Bench, attach " +
       "<strong>1 Shift Energy</strong> to a player, and play up to " +
       "<strong>1 Play card</strong>.</li>" +
-      "<li>When your Active player has enough Energy, attack. Damage lowers " +
-      "the opposing Active player's HP. At 0 HP that player is " +
+      "<li>Pick an attacker and a target, then attack when that skater has enough Energy. Damage lowers the target's HP. At 0 HP that player is " +
       "<strong>Knocked Out</strong> and you score a <strong>Goal</strong>.</li>" +
       "<li>First to <strong>4 Goals</strong> wins. A Legendary star is worth " +
       "2 Goals when Knocked Out, so protect yours and hunt theirs.</li>" +
@@ -1231,21 +1317,25 @@
       "<h3>Rules</h3>" +
       "<ul>" +
       "<li>Your deck has 40 cards: 16 players, 14 Shift Energy, and up to 10 " +
-      "Play or Multiplier cards. One copy of each player, at most 2 copies of " +
-      "each Play or Multiplier card, at least 1 goalie and at most 2.</li>" +
-      "<li>The combined Cap Hit of your 16 players must stay at or under " +
-      "<strong>2,600 Pucks</strong>. Stars cost more, so every deck makes " +
-      "real choices.</li>" +
-      "<li>You draw 7 cards to start and 1 card each turn. If your opening " +
-      "hand has no player, you redraw for free.</li>" +
+      "Play or Multiplier cards: 9 forwards, 5 defensemen and 2 goalies. " +
+      "One copy of each player and at most 2 copies of each Play or " +
+      "Multiplier card.</li>" +
+      "<li>The combined cap hit of your 16 players must fit under the " +
+      "<strong>actual NHL salary cap</strong> for the season, controlled " +
+      "by the API sync. Card cap hits are the players' real contract " +
+      "cap hits in dollars, so stars cost what they really cost.</li>" +
+      "<li>You draw 9 cards to start, your 2 forwards, defenseman and " +
+      "goalie take the ice, and you draw 1 card each turn.</li>" +
       "<li>Weakness adds 20 damage and resistance subtracts 20. The cycle is " +
       "Skill, Speed, Power, Defense, back to Skill. Goalies resist Power " +
       "and are weak to Skill.</li>" +
       "<li>Goalies take 20 less damage while fresh, with at least 10 always " +
-      "getting through. After 3 straight turns as the Active player, a " +
+      "getting through. After 3 straight turns on the ice, a " +
       "goalie is Fatigued and loses that protection until he rests.</li>" +
-      "<li>Retreating swaps your Active player with a Bench player and " +
-      "discards Energy equal to the retreat cost.</li>" +
+      "<li>A line change swaps an on-ice player with a Bench player from " +
+      "the same position and discards Energy equal to the retreat cost. " +
+      "The lone defenseman also blocks 10 damage from shots aimed at " +
+      "the forwards.</li>" +
       "<li>If 24 rounds pass, the player with more Goals wins. If Goals are " +
       "tied, the player who dealt more damage wins.</li>" +
       "<li>Injured players stay playable with 10 less HP. Sick and " +
@@ -1275,7 +1365,7 @@
       "60 Pucks for 3 cards, 100 for 5, and 140 for 7. Tap each card to " +
       "reveal it. The last card in a 5 or 7 card pack is Rare or better, " +
       "and an All-Star or Legendary card is guaranteed within 10 packs. " +
-      "Duplicates sell back for 10% of their Cap Hit.</p>" +
+      "Duplicates sell back for Pucks based on their card value.</p>" +
       "<p>Multiplier cards attach to a player: Double Shift (1.5x next " +
       "attack), Hat Trick Multiplier (2x next attack on a 50% roll), Save " +
       "Multiplier (half the next damage taken), Fantasy Multiplier (1.25x " +
@@ -1301,7 +1391,8 @@
       "form. The Live NHL tab shows live games, recent finals, the " +
       "hottest players, standings, injuries and transactions.</p>" +
       "<h3>Fantasy hockey league</h3>" +
-      "<p>Draft 3 forwards, 2 defensemen and 1 goalie under a 1,500 Puck " +
+      "<p>Draft 3 forwards, 2 defensemen and 1 goalie under a $52.0M cap, " +
+      "half the actual NHL ceiling, " +
       "cap, then play rounds against 7 CPU managers. Each round simulates " +
       "3 games from real per-game rates. Scoring: goal 4, assist 2.5, " +
       "shot 0.5, plus/minus 0.5; goalie win 4, save 0.2, goal against " +

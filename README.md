@@ -17,7 +17,7 @@
   🐛 <a href="https://github.com/c12n/puck-clash/issues">Report an issue</a>
 </p>
 
-**Version 1.1.0** | Every player on all 32 NHL teams, plus all 33 emergency backup goalies
+**Version 1.2.0** | Every player on all 32 NHL teams, plus all 33 emergency backup goalies
 
 Win matches to earn **Pucks**. Spend Pucks on random **3, 5 and 7 card packs** and see what you pulled. Build a deck under the salary cap, attach Multiplier cards, and play a fantasy hockey league scored from real NHL stats. Card stats, teams after trades, injury and sickness status all auto-update from live NHL data.
 
@@ -46,13 +46,13 @@ Open [puckclash.c12napps.com](https://puckclash.c12napps.com) in any browser. No
 
 ### iOS (sideload IPA)
 
-1. Download `PuckClash-1.1.0.ipa` from [Releases](https://github.com/c12n/puck-clash/releases).
+1. Download `PuckClash-1.2.0.ipa` from [Releases](https://github.com/c12n/puck-clash/releases).
 2. Sideload it with Feather, AltStore, SideStore or your signing tool of choice.
 3. Requires iOS 17 or later. The game is bundled for offline play and fetches live NHL data when online.
 
 ### Android (APK)
 
-1. Download `PuckClash-1.1.0.apk` from [Releases](https://github.com/c12n/puck-clash/releases).
+1. Download `PuckClash-1.2.0.apk` from [Releases](https://github.com/c12n/puck-clash/releases).
 2. Install it, allowing installs from your browser or file manager if asked.
 3. Requires Android 8.0 or later.
 
