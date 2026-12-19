@@ -38,6 +38,7 @@ import string
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -54,7 +55,7 @@ ACCOUNTS_LEGACY_PLAINTEXT = DATA_DIR / "accounts.json"
 ACCOUNTS_KEY_FILE = DATA_DIR / "accounts.key"
 SYNC_MINUTES = int(os.environ.get("PUCKCLASH_SYNC_MINUTES", "30"))
 PORT = int(os.environ.get("PUCKCLASH_PORT", "8920"))
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 NHL = "https://api-web.nhle.com/v1"
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/hockey/nhl"
@@ -1077,6 +1078,123 @@ def account_for_token(token):
     return None, None, None
 
 
+# --- Sign in with Google ----------------------------------------------
+# OAuth 2.0 authorization-code flow, hosted on this server. The
+# Google client ID and secret live in data/google-oauth.json
+# (mode 0600, never in the repo) or the PUCKCLASH_GOOGLE_CLIENT_ID
+# and PUCKCLASH_GOOGLE_CLIENT_SECRET environment variables.
+GOOGLE_CONFIG = DATA_DIR / "google-oauth.json"
+GOOGLE_REDIRECT_URI = os.environ.get(
+    "PUCKCLASH_GOOGLE_REDIRECT_URI",
+    "https://puckclash.07051969.xyz/api/auth/google/callback")
+GOOGLE_RETURN_URL = os.environ.get(
+    "PUCKCLASH_GOOGLE_RETURN_URL", "https://puckclash.c12napps.com/")
+GOOGLE_STATES = {}
+
+
+def google_config():
+    client_id = os.environ.get("PUCKCLASH_GOOGLE_CLIENT_ID")
+    client_secret = os.environ.get("PUCKCLASH_GOOGLE_CLIENT_SECRET")
+    if client_id and client_secret:
+        return client_id, client_secret
+    if GOOGLE_CONFIG.exists():
+        try:
+            cfg = json.loads(GOOGLE_CONFIG.read_text())
+            if cfg.get("client_id") and cfg.get("client_secret"):
+                return cfg["client_id"], cfg["client_secret"]
+        except Exception:
+            pass
+    return None, None
+
+
+def google_start_url():
+    client_id, _ = google_config()
+    if not client_id:
+        return None
+    state = secrets.token_urlsafe(24)
+    GOOGLE_STATES[state] = time.time() + 600
+    params = {
+        "client_id": client_id,
+        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "prompt": "select_account",
+    }
+    return ("https://accounts.google.com/o/oauth2/v2/auth?" +
+            urllib.parse.urlencode(params))
+
+
+def google_callback(code, state):
+    """Exchange the code, find or create the account, return a
+    session. Accounts are matched by Google subject ID first, then
+    by verified email, so Google sign-in lands in the same account
+    as username sign-in."""
+    expiry = GOOGLE_STATES.pop(state or "", None)
+    if not expiry or expiry < time.time():
+        return None, "Google sign-in expired. Try again."
+    client_id, client_secret = google_config()
+    if not client_id:
+        return None, "Google sign-in is not set up on this server yet."
+    token_body = urllib.parse.urlencode({
+        "code": code, "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "grant_type": "authorization_code",
+    }).encode()
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token", data=token_body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        tokens = json.loads(resp.read().decode())
+    req = urllib.request.Request(
+        "https://openidconnect.googleapis.com/v1/userinfo",
+        headers={"Authorization": "Bearer " + tokens["access_token"]})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        profile = json.loads(resp.read().decode())
+    sub = profile.get("sub")
+    email = (profile.get("email") or "").strip().lower()
+    if not sub or not email or not profile.get("email_verified", True):
+        return None, "Google did not return a verified email."
+    with ACCOUNTS_LOCK:
+        data = _load_accounts()
+        account = None
+        for candidate in data.values():
+            if candidate.get("googleSub") == sub:
+                account = candidate
+                break
+        if account is None:
+            for candidate in data.values():
+                if candidate.get("email") == email:
+                    account = candidate
+                    break
+        if account is None:
+            base = re.sub(r"[^A-Za-z0-9_.-]", "", email.split("@")[0])[:20] or "player"
+            username = base
+            suffix = 1
+            while username.lower() in data:
+                suffix += 1
+                username = "%s%d" % (base, suffix)
+            salt = secrets.token_hex(16)
+            account = {
+                "username": username, "email": email, "googleSub": sub,
+                "salt": salt,
+                "passwordHash": _hash_password(
+                    secrets.token_urlsafe(32), salt),
+                "createdAt": datetime.now(timezone.utc).isoformat(),
+                "save": None, "saveVersion": 0, "sessions": {},
+            }
+            _new_recovery_code(account)
+            data[username.lower()] = account
+        else:
+            account["googleSub"] = sub
+            account.setdefault("email", email)
+        token = _new_session(account)
+        _save_accounts(data)
+        return {"username": account["username"],
+                "email": account.get("email"), "token": token}, None
+
+
 def leaderboard():
     """Rank account players by results. Username and game stats
     only; nothing else from the encrypted accounts file is exposed.
@@ -1388,6 +1506,37 @@ class Handler(BaseHTTPRequestHandler):
                 "save": account.get("save"),
                 "saveVersion": account.get("saveVersion", 0)}),
                 "application/json")
+        if path == "/api/auth/google/start":
+            url = google_start_url()
+            if not url:
+                return self._send(503,
+                    "Sign in with Google is not set up on this server yet.",
+                    "text/plain")
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/api/auth/google/callback":
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            try:
+                result, error = google_callback(
+                    (query.get("code") or [""])[0],
+                    (query.get("state") or [""])[0])
+            except Exception as exc:
+                result, error = None, "Google sign-in failed: %s" % exc
+            if error:
+                target = GOOGLE_RETURN_URL + "#google-error=" + \
+                    urllib.parse.quote(error)
+            else:
+                target = GOOGLE_RETURN_URL + "#google-auth=" + \
+                    urllib.parse.quote(json.dumps(result))
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path == "/api/leaderboard":
             return self._send(200, json.dumps({
                 "generatedAt": datetime.now(timezone.utc).isoformat(),

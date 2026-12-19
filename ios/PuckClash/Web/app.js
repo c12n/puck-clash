@@ -175,6 +175,56 @@
       await handleAuthData(data, false);
     } catch (err) { toast(err.message); }
   }
+
+  /* Play as guest: hides sign-in/sign-up and remembers the choice
+     across refresh, app restart and cache clears. The flag is kept
+     in three places (localStorage, a one-year cookie, IndexedDB)
+     because clearing the cache can wipe any one of them. Only
+     clearing all site data brings the sign-in form back. */
+  let guestMode = false;
+  function guestFlagFromCookie() {
+    return /(?:^|; )puckclash-guest=1(?:;|$)/.test(document.cookie || "");
+  }
+  function setGuestMode(on) {
+    guestMode = on;
+    try {
+      if (on) localStorage.setItem("puckclash-guest", "1");
+      else localStorage.removeItem("puckclash-guest");
+    } catch (e) {}
+    try {
+      document.cookie = on
+        ? "puckclash-guest=1; max-age=31536000; path=/; SameSite=Lax"
+        : "puckclash-guest=; max-age=0; path=/; SameSite=Lax";
+    } catch (e) {}
+    try {
+      const req = indexedDB.open("puckclash", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("prefs");
+      req.onsuccess = () => {
+        const tx = req.result.transaction("prefs", "readwrite");
+        if (on) tx.objectStore("prefs").put("1", "guest");
+        else tx.objectStore("prefs").delete("guest");
+      };
+    } catch (e) {}
+  }
+  function initGuestMode() {
+    let stored = false;
+    try { stored = localStorage.getItem("puckclash-guest") === "1"; } catch (e) {}
+    guestMode = stored || guestFlagFromCookie();
+    if (guestMode && !stored) setGuestMode(true);
+    try {
+      const req = indexedDB.open("puckclash", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("prefs");
+      req.onsuccess = () => {
+        const get = req.result.transaction("prefs").objectStore("prefs").get("guest");
+        get.onsuccess = () => {
+          if (get.result === "1" && !guestMode) {
+            setGuestMode(true);
+            renderAccount();
+          }
+        };
+      };
+    } catch (e) {}
+  }
   let authMode = "login";
   function renderAccount() {
     const el = $("#account");
@@ -216,6 +266,12 @@
       };
       return;
     }
+    if (guestMode) {
+      el.innerHTML = '<span class="badge">Playing as guest</span> ' +
+        '<button class="btn small secondary" id="auth-show-form">Sign in or create account</button>';
+      $("#auth-show-form").onclick = () => { setGuestMode(false); renderAccount(); };
+      return;
+    }
     const fields =
       '<input id="auth-username" placeholder="Username" autocomplete="username">' +
       (authMode === "login" ? ""
@@ -233,7 +289,9 @@
       authMode === "login"
         ? '<button class="btn small" id="auth-login">Sign in</button>' +
           '<button class="btn small secondary" id="auth-show-register">Create account</button>' +
-          '<button class="btn small secondary" id="auth-show-recover">Forgot password</button>'
+          '<button class="btn small secondary" id="auth-show-recover">Forgot password</button>' +
+          '<button class="btn small" id="auth-guest">Play as guest</button>' +
+          '<button class="btn small secondary" id="auth-google">Sign in with Google</button>'
         : authMode === "register"
           ? '<button class="btn small" id="auth-register">Create account</button>' +
             '<button class="btn small secondary" id="auth-show-login">Sign in</button>'
@@ -250,6 +308,40 @@
     on("#auth-show-register", () => { authMode = "register"; renderAccount(); });
     on("#auth-show-recover", () => { authMode = "recover"; renderAccount(); });
     on("#auth-show-login", () => { authMode = "login"; renderAccount(); });
+    on("#auth-google", () => {
+      window.location.href = apiBase + "/api/auth/google/start";
+    });
+    on("#auth-guest", () => {
+      setGuestMode(true);
+      renderAccount();
+      toast("Playing as guest. Your game saves on this device.");
+    });
+  }
+
+  function handleGoogleReturn() {
+    const hash = window.location.hash || "";
+    try {
+      if (hash.startsWith("#google-auth=")) {
+        const data = JSON.parse(decodeURIComponent(hash.slice(13)));
+        history.replaceState(null, "", window.location.pathname);
+        setGuestMode(false);
+        auth = { username: data.username, email: data.email || null,
+                 token: data.token };
+        try { localStorage.setItem("puckclash-auth", JSON.stringify(auth)); } catch (e) {}
+        renderAccount();
+        fetch(apiBase + "/api/me", {
+          headers: { "X-Auth-Token": auth.token },
+        }).then(r => r.json()).then(me => {
+          if (me.save) { save = me.save; persist(); }
+          else uploadSave();
+          renderAll();
+          toast("Signed in with Google as " + data.username + ".");
+        }).catch(() => toast("Signed in with Google as " + data.username + "."));
+      } else if (hash.startsWith("#google-error=")) {
+        toast(decodeURIComponent(hash.slice(14)));
+        history.replaceState(null, "", window.location.pathname);
+      }
+    } catch (e) {}
   }
   function newSave() {
     const rng = G.makeRng();
@@ -1559,7 +1651,10 @@
       "players may be scratched. The first trade each round is free, " +
       "injured swaps are always free, and later trades cost 35 Pucks.</p>" +
       "<h3>Accounts</h3>" +
-      "<p>Guest play saves on this device only. Create an account with a " +
+      "<p>Tap Play as guest and the sign-in form disappears. The " +
+      "choice is remembered when you refresh, restart the app or " +
+      "clear the cache; only clearing all site data brings the " +
+      "form back. Guest play saves on this device only. Create an account with a " +
       "username and password and your Pucks, collection, deck and fantasy " +
       "league save to the server, ready on every device where you sign " +
       "in. Accounts are stored encrypted on the server, never as " +
@@ -1569,6 +1664,8 @@
       "</div>";
   }
 
+  initGuestMode();
+  handleGoogleReturn();
   loadData().catch(err => {
     $("#sync-line").textContent = "Could not load NHL data: " + err.message;
   });
